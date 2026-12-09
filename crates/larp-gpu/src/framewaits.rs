@@ -31,7 +31,7 @@
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// A call of the title's into the layer that its frame's threads make.
@@ -216,23 +216,45 @@ const PLACES: usize = 256;
 struct Place {
     at: AtomicUsize,
     sums: [AtomicU64; 4],
+    /// The last thread that called from here.
+    thread: AtomicU32,
+    /// Since the last report: its calls by the [`WHEN_MS`] slice of the
+    /// frame after the present they began in (the last: later).
+    when: [AtomicU32; WHENS],
 }
 
-static SLEEPS: [Place; PLACES + 1] =
-    [const { Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4] } }; PLACES + 1];
+/// The slices of a frame that a place's calls are counted by, and their
+/// milliseconds.
+const WHENS: usize = 16;
+const WHEN_MS: u64 = 5;
 
-/// The sums of the place `key`, which takes a free one the first time.
-fn place(key: usize) -> &'static [AtomicU64; 4] {
+static SLEEPS: [Place; PLACES + 1] = [const {
+    Place {
+        at: AtomicUsize::new(0),
+        sums: [const { AtomicU64::new(0) }; 4],
+        thread: AtomicU32::new(0),
+        when: [const { AtomicU32::new(0) }; WHENS],
+    }
+}; PLACES + 1];
+
+/// The place `key`, which takes a free one the first time.
+fn place(key: usize) -> &'static Place {
     for place in &SLEEPS[..PLACES] {
         let at = match place.at.load(Relaxed) {
             0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),
             at => at,
         };
         if at == key {
-            return &place.sums;
+            return place;
         }
     }
-    &SLEEPS[PLACES].sums
+    &SLEEPS[PLACES]
+}
+
+/// Nanoseconds since the title's last present began (from the first look
+/// at the clock while none has).
+pub(crate) fn since_present_ns() -> u64 {
+    now().saturating_sub(PRESENT_AT.load(Relaxed))
 }
 
 /// Two `Sleep` calls from one place on one thread are passes of one loop
@@ -252,7 +274,11 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
         return sleep();
     }
     let key = at + 1;
-    let sums = place(key);
+    let place = place(key);
+    let sums = &place.sums;
+    // SAFETY: no arguments.
+    place.thread.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+    place.when[((since_present_ns() / 1_000_000 / WHEN_MS) as usize).min(WHENS - 1)].fetch_add(1, Relaxed);
     let began = Instant::now();
     if let Some((last, returned)) = LAST_SLEEP.get()
         && last == key
@@ -272,13 +298,16 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
 
 /// The report's line for the title's `Sleep` calls.
 fn sleeps(frames: f64) {
-    let mut places: Vec<(usize, [u64; 4])> = SLEEPS
-        .iter()
-        .filter_map(|p| {
-            let sums = p.sums.each_ref().map(|c| c.swap(0, Relaxed));
-            (sums[0] > 0).then(|| (p.at.load(Relaxed), sums))
-        })
-        .collect();
+    let mut places: Vec<(usize, [u64; 4])> = Vec::new();
+    let mut whens: Vec<(usize, u32, [u32; WHENS])> = Vec::new();
+    for p in &SLEEPS {
+        let sums = p.sums.each_ref().map(|c| c.swap(0, Relaxed));
+        let when = p.when.each_ref().map(|c| c.swap(0, Relaxed));
+        if sums[0] > 0 {
+            places.push((p.at.load(Relaxed), sums));
+            whens.push((p.at.load(Relaxed), p.thread.load(Relaxed), when));
+        }
+    }
     if places.is_empty() {
         return;
     }
@@ -307,6 +336,24 @@ fn sleeps(frames: f64) {
         places.len(),
         ms(all),
         named.join("; "),
+    );
+    let at_text = |at: usize| match at {
+        0 => "further places".to_owned(),
+        1 => "below the title's image".to_owned(),
+        at => format!("+{:#x}", at - 1),
+    };
+    let threads: Vec<String> = places
+        .iter()
+        .take(8)
+        .filter_map(|&(at, _)| {
+            let (_, thread, when) = whens.iter().find(|w| w.0 == at)?;
+            let when: Vec<String> = when.iter().map(|&n| format!("{:.1}", f64::from(n) / frames)).collect();
+            Some(format!("{} thread #{thread}: {}", at_text(at), when.join(" ")))
+        })
+        .collect();
+    tracing::info!(
+        "the title's Sleep places, the thread that called last and the calls a frame by the {WHEN_MS} ms after the present they began in (the last: later): {}",
+        threads.join("; "),
     );
 }
 

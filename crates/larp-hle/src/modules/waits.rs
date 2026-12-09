@@ -33,10 +33,193 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    if larp_gpu::threadcpu::on() {
+        note_place(place);
+    }
+    if ms > 0
+        && let Some(us) = shortened(place)
+    {
+        larp_gpu::framewaits::title_sleep(place, ms, || std::thread::sleep(Duration::from_micros(us)));
+        return;
+    }
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
     });
+}
+
+/// `LARP_SLEEP_SHORT=<1|ab>:<us>:<place>[,<place>...]`: the title's
+/// `Sleep(ms)` from those places (hex offsets in its image, as the frame's
+/// waits name them) sleeps `us` microseconds instead; `ab` switches it on
+/// and off at each report line. A test of whether the title's frame waits
+/// on those polls.
+struct Short {
+    ab: bool,
+    us: u64,
+    places: Vec<usize>,
+}
+
+fn short_plan() -> Option<&'static Short> {
+    static PLAN: OnceLock<Option<Short>> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        let raw = std::env::var("LARP_SLEEP_SHORT").ok()?;
+        let plan = parse_short(&raw);
+        match &plan {
+            Some(p) => {
+                tracing::info!(us = p.us, ab = p.ab, places = ?p.places.iter().map(|a| format!("+{a:#x}")).collect::<Vec<_>>(), "LARP_SLEEP_SHORT: the title's Sleep from these places shortened");
+                if p.ab {
+                    larp_gpu::threadcpu::on_line_ended(short_line);
+                }
+            }
+            None => tracing::warn!("LARP_SLEEP_SHORT={raw:?} not understood (<1|ab>:<us>:<place>[,<place>...])"),
+        }
+        plan
+    })
+    .as_ref()
+}
+
+fn parse_short(raw: &str) -> Option<Short> {
+    let mut parts = raw.trim().splitn(3, ':');
+    let ab = match parts.next()?.trim() {
+        "1" => false,
+        "ab" => true,
+        _ => return None,
+    };
+    let us: u64 = parts.next()?.trim().parse().ok()?;
+    let places: Vec<usize> = parts
+        .next()?
+        .split(',')
+        .map(|p| usize::from_str_radix(p.trim().trim_start_matches('+').trim_start_matches("0x"), 16).ok())
+        .collect::<Option<_>>()?;
+    (us > 0 && us <= 100_000 && !places.is_empty()).then_some(Short { ab, us, places })
+}
+
+/// Whether the places are shortened now (`ab`: for this report line).
+static SHORT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn short_line() {
+    let was = SHORT_NOW.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "title sleeps: the chosen places' Sleep {} for the line above (LARP_SLEEP_SHORT)",
+        if was { "shortened" } else { "as asked" }
+    );
+}
+
+/// The microseconds the title's `Sleep` from `place` sleeps instead, if
+/// it is shortened now.
+fn shortened(place: usize) -> Option<u64> {
+    let plan = short_plan()?;
+    if plan.ab && !SHORT_NOW.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    plan.places.contains(&place).then_some(plan.us)
+}
+
+/// With the thread report on: for the first calls from each place, the
+/// title's return addresses on the stack above it and its code around
+/// them, to the log (the place's loop and what it polls).
+fn note_place(place: usize) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<usize, (u32, Vec<Vec<usize>>)>>> = Mutex::new(None);
+    let Some(base) = runtime::main_image() else { return };
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (tries, chains) = seen.get_or_insert_with(HashMap::new).entry(place).or_default();
+        if chains.len() >= 3 || *tries >= 64 {
+            return;
+        }
+        *tries += 1;
+    }
+    let size = runtime::image_size(base);
+    let chain = title_chain(base, size);
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, chains) = seen.get_or_insert_with(HashMap::new).entry(place).or_default();
+        if chains.len() >= 3 || chains.contains(&chain) {
+            return;
+        }
+        chains.push(chain.clone());
+    }
+    let offsets: Vec<String> = chain.iter().map(|a| format!("+{:#x}", a - base)).collect();
+    let code = |from: usize, len: usize| -> String {
+        let mut bytes = vec![0u8; len];
+        let mut read = 0usize;
+        // SAFETY: our own process; a range the kernel copies or refuses.
+        let ok = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                from as *const _,
+                bytes.as_mut_ptr().cast(),
+                len,
+                &mut read,
+            )
+        } != 0;
+        if !ok {
+            return "unreadable".to_owned();
+        }
+        bytes[..read].iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let at = base + place;
+    tracing::info!(
+        "title sleep place +{place:#x}: return addresses into the title above it {}; code at +{:#x}: {}",
+        offsets.join(" "),
+        place.saturating_sub(0x200),
+        code(at.saturating_sub(0x200), 0x240),
+    );
+    for &ret in chain.iter().skip(1).take(4) {
+        tracing::info!("title sleep place +{place:#x}: code before +{:#x}: {}", ret - base, code(ret - 0x80, 0x90));
+    }
+}
+
+/// Return addresses into the title's image on this thread's stack, the
+/// nearest first: values in the image whose bytes before are a call.
+fn title_chain(base: usize, size: usize) -> Vec<usize> {
+    let mut low = 0usize;
+    let mut high = 0usize;
+    // SAFETY: out values.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+    let here = 0usize;
+    let mut at = (&raw const here as usize) & !7;
+    let end = high.min(at + 0x8000);
+    let mut out = Vec::new();
+    let calls = |ret: usize| -> bool {
+        if ret < base + 8 {
+            return false;
+        }
+        let mut b = [0u8; 7];
+        let mut read = 0usize;
+        // SAFETY: our own process; a range the kernel copies or refuses.
+        let ok = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                (ret - 7) as *const _,
+                b.as_mut_ptr().cast(),
+                7,
+                &mut read,
+            )
+        } != 0;
+        if !ok || read != 7 {
+            return false;
+        }
+        b[2] == 0xe8                                              // call rel32
+            || (b[1] == 0xff && b[2] == 0x15)                     // call [rip+disp32]
+            || (b[5] == 0xff && (b[6] & 0xf8) == 0xd0)            // call reg
+            || (b[4] == 0xff && (b[5] & 0xf8) == 0x50)            // call [reg+disp8]
+            || (b[1] == 0xff && (b[2] & 0xf8) == 0x90)            // call [reg+disp32]
+            || (b[3] == 0xff && (b[4] & 0xf8) == 0x50)            // call [reg+sib+disp8]
+            || (b[0] == 0xff && (b[1] & 0xf8) == 0x90)            // call [reg+sib+disp32]
+            || (b[5] == 0xff && (b[6] & 0xf8) == 0x10)            // call [reg]
+    };
+    while at + 8 <= end && out.len() < 10 {
+        // SAFETY: a word of this thread's own stack, below its top.
+        let v = unsafe { std::ptr::read(at as *const usize) };
+        if (base..base + size).contains(&v) && calls(v) {
+            out.push(v);
+        }
+        at += 8;
+    }
+    out
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -355,5 +538,23 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod short_tests {
+    use super::parse_short;
+
+    #[test]
+    fn sleep_short_reads_its_mode_microseconds_and_places() {
+        let p = parse_short("ab:300:43ae2ad,+0x1e951bb").unwrap();
+        assert!(p.ab);
+        assert_eq!(p.us, 300);
+        assert_eq!(p.places, vec![0x43ae2ad, 0x1e951bb]);
+        assert!(!parse_short("1:250:10").unwrap().ab);
+        assert!(parse_short("2:250:10").is_none());
+        assert!(parse_short("ab:0:10").is_none());
+        assert!(parse_short("ab:300:").is_none());
+        assert!(parse_short("ab:300:zz").is_none());
     }
 }

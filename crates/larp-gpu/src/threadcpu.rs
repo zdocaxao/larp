@@ -146,7 +146,7 @@ fn background(hold: bool, threads: &HashMap<u32, (u64, String)>) {
 }
 
 /// Whether `LARP_THREAD_CPU=1`.
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_THREAD_CPU").is_ok_and(|v| v.trim() == "1");
@@ -526,7 +526,18 @@ struct Samples {
     line_under: HashMap<u32, Vec<[u64; 3]>>,
     /// Since the start, lines of play only: those addresses, by thread.
     under: HashMap<(u32, u64), u32>,
+    /// Since the last report line, by thread and [`SLICE_MS`] slice of the
+    /// frame after the present: samples waiting in a kernel call, in the
+    /// layer, in the title's image, elsewhere.
+    line_slices: HashMap<(u32, u8), [u32; 4]>,
+    /// Since the start, lines of play only: those.
+    slices: HashMap<(u32, u8), [u32; 4]>,
 }
+
+/// The slices of the frame the samples are counted by, and their
+/// milliseconds (the last: later).
+const SLICES: u64 = 16;
+const SLICE_MS: u64 = 5;
 
 /// An image's base and end (`ntdll.dll`; the layer's own).
 fn image_of(name: Option<&str>) -> (u64, u64) {
@@ -598,12 +609,22 @@ fn sampler() {
     let mut handles: HashMap<u32, HANDLE> = HashMap::new();
     // SAFETY: a plain value, filled by the kernel.
     let mut context: Box<Context> = Box::new(unsafe { std::mem::zeroed() });
-    let mut taken: Vec<(u32, u64, [u64; 3])> = Vec::with_capacity(AT_A_TICK);
+    let mut taken: Vec<(u32, u64, [u64; 3], usize)> = Vec::with_capacity(AT_A_TICK);
     let mut next = 0usize;
     let (ntdll, ntdll_end) = image_of(Some("ntdll.dll"));
     let (own, own_end) = image_of(None);
+    let mut title = (0u64, 0u64);
+    let mut ticks = 0u64;
     let mut stack = [0u64; 96];
     loop {
+        if title.0 == 0 && ticks % 1000 == 0 {
+            title = modules()
+                .into_iter()
+                .filter(|m| m.2.starts_with("larp-image-"))
+                .max_by_key(|m| m.1 - m.0)
+                .map_or((0, 0), |m| (m.0, m.1));
+        }
+        ticks += 1;
         std::thread::sleep(std::time::Duration::from_micros(1000));
         let targets: Vec<u32> = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if targets.is_empty() {
@@ -646,18 +667,33 @@ fn sampler() {
             for (slot, a) in under.iter_mut().zip(stack[..read / 8].iter().copied().filter(|a| (own..own_end).contains(a))) {
                 *slot = a;
             }
-            taken.push((id, rip, under));
+            // A thread stopped just past a `syscall` in the system's library
+            // waits in the kernel.
+            let class = if (ntdll + 2..ntdll_end).contains(&rip) {
+                // SAFETY: two bytes of the system library's mapped image.
+                let before = unsafe { std::ptr::read_unaligned((rip - 2) as *const [u8; 2]) };
+                if before == [0x0f, 0x05] { 0 } else { 3 }
+            } else if (own..own_end).contains(&rip) {
+                1
+            } else if (title.0..title.1).contains(&rip) {
+                2
+            } else {
+                3
+            };
+            taken.push((id, rip, under, class));
         }
         if taken.is_empty() {
             continue;
         }
+        let slice = (crate::framewaits::since_present_ns() / 1_000_000 / SLICE_MS).min(SLICES - 1) as u8;
         let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
         let s = samples.get_or_insert_with(Samples::default);
-        for &(id, rip, under) in &taken {
+        for &(id, rip, under, class) in &taken {
             s.line.entry(id).or_default().push(rip);
             if under[0] != 0 {
                 s.line_under.entry(id).or_default().push(under);
             }
+            s.line_slices.entry((id, slice)).or_default()[class] += 1;
         }
     }
 }
@@ -677,8 +713,15 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
     let name = |id: u32| names.get(&id).map_or("", |n| n.1.as_str()).to_owned();
     let line = std::mem::take(&mut s.line);
     let line_under = std::mem::take(&mut s.line_under);
+    let line_slices = std::mem::take(&mut s.line_slices);
     // Only lines of play are kept (a world drawn: menus and loading left out).
     if playing {
+        for (key, counts) in line_slices {
+            let all = s.slices.entry(key).or_default();
+            for (a, n) in all.iter_mut().zip(counts) {
+                *a += n;
+            }
+        }
         for (&id, all) in &line_under {
             for under in all {
                 for &a in under.iter().filter(|a| **a != 0) {
@@ -729,6 +772,9 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
     }
     for (&(id, a), &n) in &s.under {
         let _ = writeln!(text, "under {id} {a:x} {n}");
+    }
+    for (&(id, slice), c) in &s.slices {
+        let _ = writeln!(text, "slice {id} {slice} {} {} {} {}", c[0], c[1], c[2], c[3]);
     }
     match std::fs::write(&path, text) {
         Ok(()) => tracing::info!("  sampling: places written to {}", path.display()),

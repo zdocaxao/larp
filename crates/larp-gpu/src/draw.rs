@@ -3344,6 +3344,7 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        let zone_setup = larp_tracy::zone_fine!("bind: heaps, root, pipeline");
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3387,6 +3388,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        drop(zone_setup);
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3418,6 +3420,7 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
+            let zone_tables = larp_tracy::zone_fine!("bind: tables (lists or samplers)");
             let list_view = if plan.lists {
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
@@ -3435,6 +3438,7 @@ impl State {
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
+            drop(zone_tables);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
@@ -3449,6 +3453,7 @@ impl State {
             // copied back into title memory afterwards.
             let writes = t.stores;
             // Title memory by address: what the shader finds it by.
+            let zone_memory = larp_tracy::zone_fine!("bind: title memory by address");
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
@@ -3462,6 +3467,8 @@ impl State {
             } else {
                 None
             };
+            drop(zone_memory);
+            let zone_user = larp_tracy::zone_fine!("bind: user data");
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3492,6 +3499,8 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            drop(zone_user);
+            let zone_views = larp_tracy::zone_fine!("bind: root CBVs and SRVs");
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -3586,6 +3595,8 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            drop(zone_views);
+            let _zone_uavs = larp_tracy::zone_fine!("bind: root UAVs");
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound

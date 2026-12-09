@@ -694,6 +694,11 @@ fn copy_host_ns(k: usize, since: std::time::Instant) -> std::time::Instant {
     now
 }
 
+/// Since the last report line, the fed heap's copies as queued: by size
+/// (up to 64, 256, 1 Ki, 4 Ki, 16 Ki, 64 Ki bytes, more), their bytes, and
+/// those whose offsets and length are multiples of 16, of 4 (not of 16).
+static HEAP_SIZES: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
 /// The fewest copies recorded in pieces, and the fewest of a piece.
 const COPY_PARALLEL_LEAST: usize = 96;
 const COPY_PARALLEL_PIECE: usize = 48;
@@ -1173,6 +1178,25 @@ pub(crate) fn copy_line(frames: f64) {
     let runs = COPY_RUNS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let host_ms = COPY_HOST_NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let resets = [0u64; 2];
+    let sizes = HEAP_SIZES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if sizes[..7].iter().any(|&v| v > 0) && crate::cardzones::times() {
+        let all: u64 = sizes[..7].iter().sum();
+        tracing::info!(
+            "the fed heap's copies per frame as queued: {:.0} ({:.2} MB); up to 64 B {:.0}, 256 B {:.0}, 1 KiB {:.0}, 4 KiB {:.0}, \
+             16 KiB {:.0}, 64 KiB {:.0}, more {:.0}; offsets and length multiples of 16 {:.0}%, of 4 only {:.0}%",
+            all as f64 / frames,
+            sizes[7] as f64 / 1e6 / frames,
+            sizes[0] as f64 / frames,
+            sizes[1] as f64 / frames,
+            sizes[2] as f64 / frames,
+            sizes[3] as f64 / frames,
+            sizes[4] as f64 / frames,
+            sizes[5] as f64 / frames,
+            sizes[6] as f64 / frames,
+            sizes[8] as f64 * 100.0 / all.max(1) as f64,
+            sizes[9] as f64 * 100.0 / all.max(1) as f64,
+        );
+    }
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -8758,6 +8782,26 @@ impl Host {
         COPY_RUNS[0].fetch_add(1, Ordering::Relaxed);
         COPY_RUNS[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
         COPY_RUNS[2].fetch_add(count as u64, Ordering::Relaxed);
+        crate::copybench::once(&self.device);
+        // The fed heap's copies by size and by alignment, for the report.
+        for c in copies.iter().filter(|c| matches!(c.class, CopyClass::Heap)) {
+            let bucket = match c.len {
+                0..=64 => 0,
+                65..=256 => 1,
+                257..=1024 => 2,
+                1025..=4096 => 3,
+                4097..=16384 => 4,
+                16385..=65536 => 5,
+                _ => 6,
+            };
+            HEAP_SIZES[bucket].fetch_add(1, Ordering::Relaxed);
+            HEAP_SIZES[7].fetch_add(c.len, Ordering::Relaxed);
+            if (c.at | c.offset | c.len) % 16 == 0 {
+                HEAP_SIZES[8].fetch_add(1, Ordering::Relaxed);
+            } else if (c.at | c.offset | c.len) % 4 == 0 {
+                HEAP_SIZES[9].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // One run of many copies: recorded in pieces on several lists at
         // once (`LARP_COPY_PARALLEL`), sent in one call.
         if opt

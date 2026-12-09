@@ -258,6 +258,7 @@ pub extern "system" fn XApuEnqueueCommand(
     command: *const CommandId,
     total: *mut u32,
 ) -> HRESULT {
+    larp_gpu::threadcpu::audio_thread();
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }

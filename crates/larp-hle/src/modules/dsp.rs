@@ -241,6 +241,7 @@ pub extern "system" fn XDspSubmitCommand(
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    larp_gpu::threadcpu::audio_thread();
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }

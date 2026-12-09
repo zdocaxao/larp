@@ -5687,7 +5687,15 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
+            let count = {
+                let _z = larp_tracy::zone_fine!("build: layout entries");
+                tablefill::entries(described, &mut built.entries)?
+            };
+            let window = self.part
+                ^ list.id().rotate_left(13)
+                ^ self.live.serial().rotate_left(27)
+                ^ (heap_key as u64).rotate_left(41)
+                ^ now.moved.rotate_left(53);
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -5770,12 +5778,18 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                tablefill::walked_anew(window, record, e >> tablefill::CLASS_SHIFT & 3);
+                let bytes = {
+                    let _z = larp_tracy::zone_fine!("build: bytes_word");
+                    title(k).and_then(|_| bytes_word(list, host, handle(k)))
+                };
+                let entry = match bytes {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
+                        let _z = larp_tracy::zone_fine!("build: list_entry");
                         self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
                     }
                 };
@@ -5787,6 +5801,7 @@ impl State {
             }
             built.owe();
             if changed {
+                let _z = larp_tracy::zone_fine!("build: put the list in scratch");
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =

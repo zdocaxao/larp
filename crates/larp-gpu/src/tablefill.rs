@@ -345,6 +345,12 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Profiling (with the card's time): entries a build walked anew whose
+    /// record and class it already walked anew in the same standing window
+    /// (part, host list, live serial, view heap, moved count), and those it
+    /// had not.
+    RepeatRecords,
+    FreshRecords,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -453,7 +459,33 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         carry_check_text(v),
+    ) + &format!(
+        "; records walked anew: {:.0} first seen in their window, {:.0} seen there already",
+        at(N::FreshRecords),
+        at(N::RepeatRecords),
     )
+}
+
+thread_local! {
+    /// The window and the records walked anew in it ([`walked_anew`]).
+    static WINDOW: std::cell::RefCell<(u64, std::collections::HashSet<([u64; 4], u32)>)> = Default::default();
+}
+
+/// Profiling only (with the card's time): counts whether `record` (of class
+/// `class`) was already walked anew by this thread in `window`.
+pub(crate) fn walked_anew(window: u64, record: Option<[u64; 4]>, class: u32) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        return;
+    }
+    let Some(record) = record else { return };
+    let repeat = WINDOW.with_borrow_mut(|(key, seen)| {
+        if *key != window {
+            *key = window;
+            seen.clear();
+        }
+        !seen.insert((record, class))
+    });
+    add(if repeat { N::RepeatRecords } else { N::FreshRecords }, 1);
 }
 
 /// The check's counts, for [`text`].

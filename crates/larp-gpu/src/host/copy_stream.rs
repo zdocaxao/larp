@@ -44,6 +44,27 @@ impl Runs {
             Self::Indexed(r) => r.len(),
         }
     }
+    /// With a single run: its copies in the order [`Runs::emit`] sends them,
+    /// to be sent in pieces on several lists at once ([`send`] each piece).
+    /// The copies of a run write no byte twice, so the pieces may run in
+    /// any order, side by side.
+    pub(super) fn single_order(&self, info: impl Fn(usize) -> Info, batch: bool) -> Option<Vec<usize>> {
+        match self {
+            Self::Direct(n) => Some((0..*n).collect()),
+            Self::Indexed(r) if r.len() == 1 => {
+                let mut run = r[0].clone();
+                if batch && run.len() > 2 {
+                    run.sort_unstable_by_key(|&i| {
+                        let c = info(i);
+                        (c.0, c.1, c.2)
+                    });
+                }
+                Some(run)
+            }
+            Self::Indexed(_) => None,
+        }
+    }
+
     pub(super) fn emit(
         &mut self,
         k: usize,
@@ -75,7 +96,7 @@ fn emit(
 
 // Fold adjacent source and destination spans only within the same barrier
 // interval and accounting class. Never read the next descriptor twice.
-fn send(
+pub(super) fn send(
     indices: impl Iterator<Item = usize>,
     info: impl Fn(usize) -> Info,
     batch: bool,
@@ -125,6 +146,51 @@ mod tests {
                 ops
             })
             .collect()
+    }
+
+    /// The bytes each copy sends: (destination, its offset) to the
+    /// (source, its offset) they come from.
+    fn bytes(v: &[Info], ops: &[(usize, u64)]) -> std::collections::BTreeMap<(usize, u64), (usize, u64)> {
+        let mut out = std::collections::BTreeMap::new();
+        for &(i, len) in ops {
+            let (dst, src, at, off, _, _) = v[i];
+            for b in 0..len {
+                assert!(out.insert((dst, at + b), (src, off + b)).is_none(), "a byte written twice in a run");
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_single_run_sent_in_pieces_sends_the_same_bytes() {
+        let mut seed = 77u64;
+        for trial in 0..600 {
+            let mut v = vec![];
+            for i in 0..1 + trial % 300 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let d = (seed >> 61) as usize % 2;
+                let len = 1 + (seed >> 40) % 9;
+                // Disjoint in each destination; sometimes out of order.
+                let at = if trial % 3 == 0 { (i as u64) * 16 } else { ((i as u64 * 7919) % 4096) * 16 };
+                v.push((d, 3, at, i as u64 * 16, len, i % 2));
+            }
+            let fallback = || super::super::copy_runs_core(v.len(), |i| (v[i].0, v[i].2, v[i].4));
+            for fast in [true, false] {
+                let mut runs = if fast { prepare(v.len(), |i| v[i], fallback) } else { Runs::Indexed(fallback()) };
+                for batch in [false, true] {
+                    let Some(order) = runs.single_order(|i| v[i], batch) else { continue };
+                    let mut whole = vec![];
+                    runs.emit(0, |i| v[i], batch, |i, n| whole.push((i, n)));
+                    for pieces in [2, 3, 4] {
+                        let mut parts = vec![];
+                        for piece in order.chunks(order.len().div_ceil(pieces).max(1)) {
+                            send(piece.iter().copied(), |i| v[i], batch, |i, n| parts.push((i, n)));
+                        }
+                        assert_eq!(bytes(&v, &whole), bytes(&v, &parts), "trial {trial}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

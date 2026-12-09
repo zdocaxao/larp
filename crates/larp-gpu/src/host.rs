@@ -627,6 +627,74 @@ impl Spans {
 
 mod copy_stream;
 
+/// `LARP_COPY_PARALLEL=<n>` (2 to 4): a submission's copies of one run, when
+/// there are at least [`COPY_PARALLEL_LEAST`], are recorded in up to `n`
+/// pieces at once, by the submitting thread and `n - 1` copy recorders of
+/// the layer's ([`copy_recorder`]), and sent to the copy queue in one call.
+/// A copy is a call into the driver (thousands a frame from the fed heap,
+/// most of the submit path's time in the city): the submission waits for
+/// the slowest piece instead of the whole. 1 or unset: one list, as before.
+fn copy_parallel() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("LARP_COPY_PARALLEL").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 4);
+        if n > 1 {
+            tracing::info!(pieces = n, "copy queue: a submission's copies recorded in pieces at once (LARP_COPY_PARALLEL)");
+        }
+        n
+    })
+}
+
+/// The fewest copies recorded in pieces, and the fewest of a piece.
+const COPY_PARALLEL_LEAST: usize = 96;
+const COPY_PARALLEL_PIECE: usize = 48;
+
+/// A piece of a submission's copies for a copy recorder: the host, the
+/// copies and the piece's indices into them (borrowed: the submitting
+/// thread waits for the reply before they go), and where to reply.
+struct CopyJob {
+    host: usize,
+    copies: usize,
+    copies_len: usize,
+    order: usize,
+    order_len: usize,
+    piece: usize,
+    reply: std::sync::mpsc::SyncSender<(usize, Option<(Small, [u64; 2 * COPY_CLASSES])>)>,
+}
+
+/// The copy recorders, started at the first use.
+fn copy_recorders() -> &'static [std::sync::mpsc::Sender<CopyJob>] {
+    static WORKERS: OnceLock<Vec<std::sync::mpsc::Sender<CopyJob>>> = OnceLock::new();
+    WORKERS.get_or_init(|| {
+        (1..copy_parallel())
+            .filter_map(|k| {
+                let (send, jobs) = std::sync::mpsc::channel::<CopyJob>();
+                std::thread::Builder::new()
+                    .name(format!("larp-copy-recorder-{k}"))
+                    .spawn(move || copy_recorder(jobs))
+                    .ok()
+                    .map(|_| send)
+            })
+            .collect()
+    })
+}
+
+/// A copy recorder: records the pieces it is given on copy lists of its own.
+fn copy_recorder(jobs: std::sync::mpsc::Receiver<CopyJob>) {
+    frame_thread();
+    while let Ok(job) = jobs.recv() {
+        // SAFETY: the submitting thread holds the host, the copies and the
+        // piece's indices, and waits for this reply before letting them go.
+        let piece = unsafe {
+            let host = &*(job.host as *const Host);
+            let copies = std::slice::from_raw_parts(job.copies as *const CopyRef<'_>, job.copies_len);
+            let order = std::slice::from_raw_parts(job.order as *const usize, job.order_len);
+            host.record_copies(copies, order, true)
+        };
+        let _ = job.reply.send((job.piece, piece));
+    }
+}
+
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
 /// same offsets of the same buffer (the destinations are buffers of their
@@ -8514,6 +8582,93 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
+    /// Records `order`'s copies (indices into `copies`, joined where
+    /// contiguous) on a copy list of this thread's and closes it: the list,
+    /// and its copies and bytes by class.
+    fn record_copies(&self, copies: &[CopyRef<'_>], order: &[usize], batch: bool) -> Option<(Small, [u64; 2 * COPY_CLASSES])> {
+        let (lease, list) = self.copy_list()?;
+        let info = |i: usize| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        // SAFETY: the list is open on this thread's copy allocator; the
+        // caller keeps every buffer alive until the submission finishes.
+        let closed = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                copy_stream::send(order.iter().copied(), info, batch, |i, len| {
+                    let c = &copies[i];
+                    list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+                    local[2 * c.class as usize] += 1;
+                    local[2 * c.class as usize + 1] += len;
+                });
+                list.Close()
+            })
+        };
+        match closed {
+            Ok(()) => Some(((lease, list), local)),
+            Err(e) => {
+                tracing::warn!(error = %e, "copy queue: a piece of the copies not recorded");
+                None
+            }
+        }
+    }
+
+    /// The copies of one run, `order`, in pieces recorded at once by this
+    /// thread and the copy recorders ([`copy_parallel`]), the lists sent to
+    /// the copy queue in one call. The copies of a run write no byte twice,
+    /// so the pieces need no barrier between them.
+    fn copy_send_parallel(&self, number: u64, copies: &[CopyRef<'_>], order: &[usize]) {
+        let workers = copy_recorders();
+        let pieces = (workers.len() + 1).min(order.len().div_ceil(COPY_PARALLEL_PIECE)).max(1);
+        let size = order.len().div_ceil(pieces);
+        let chunks: Vec<&[usize]> = order.chunks(size).collect();
+        let (reply, replies) = std::sync::mpsc::sync_channel(chunks.len());
+        let mut asked = 0;
+        for (k, chunk) in chunks.iter().enumerate().skip(1) {
+            let job = CopyJob {
+                host: std::ptr::from_ref(self) as usize,
+                copies: copies.as_ptr() as usize,
+                copies_len: copies.len(),
+                order: chunk.as_ptr() as usize,
+                order_len: chunk.len(),
+                piece: k,
+                reply: reply.clone(),
+            };
+            if workers[k - 1].send(job).is_ok() {
+                asked += 1;
+            } else {
+                // (A recorder gone: this thread records the piece.)
+                let _ = reply.send((k, self.record_copies(copies, chunk, true)));
+                asked += 1;
+            }
+        }
+        let mut done: Vec<Option<(Small, [u64; 2 * COPY_CLASSES])>> = (0..chunks.len()).map(|_| None).collect();
+        done[0] = Some(self.record_copies(copies, chunks[0], true).unwrap_or_else(|| fail(format_args!("no list for the copy queue"))));
+        // Every piece is waited for before the copies (borrowed by the
+        // recorders) go out of scope.
+        for _ in 0..asked {
+            let Ok((k, piece)) = replies.recv() else {
+                fail(format_args!("a copy recorder ended"));
+            };
+            done[k] = Some(piece.unwrap_or_else(|| fail(format_args!("no list for the copy queue"))));
+        }
+        let lists: Vec<Option<ID3D12CommandList>> =
+            done.iter().map(|d| d.as_ref().and_then(|((_, list), _)| list.cast().ok())).collect();
+        // SAFETY: closed lists of this submission's copies, in order.
+        crate::submitzones::host(|| unsafe { self.copy_queue.ExecuteCommandLists(&lists) });
+        for (small, local) in done.into_iter().flatten() {
+            keep_copy(number, small);
+            for (idx, val) in local.into_iter().enumerate() {
+                if val != 0 {
+                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         crate::record_stats::requested(copies.len());
@@ -8528,6 +8683,17 @@ impl Host {
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
+            return;
+        }
+        // One run of many copies: recorded in pieces on several lists at
+        // once (`LARP_COPY_PARALLEL`), sent in one call.
+        if opt
+            && count == 1
+            && copy_parallel() > 1
+            && copies.len() >= COPY_PARALLEL_LEAST
+            && let Some(order) = runs.single_order(info, opt)
+        {
+            self.copy_send_parallel(number, copies, &order);
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {

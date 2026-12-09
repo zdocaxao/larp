@@ -34,7 +34,7 @@ jobs:
 
       - name: Unit tests of the layer's own changes
         run: |
-          cargo test -p larp-gpu --lib -- table_cache threadcpu every_place_is_counted
+          cargo test -p larp-gpu --lib -- table_cache threadcpu every_place_is_counted copy_stream
           cargo test -p larp-hle --lib -- modules::apu::
 
       - name: Build

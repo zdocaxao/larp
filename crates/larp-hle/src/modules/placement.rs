@@ -405,12 +405,15 @@ pub extern "system" fn CreateThread(
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, id);
+        name_title_thread(thread, start);
+        return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
+    name_title_thread(thread, start);
     bind(thread, Side::Title);
     if !resume_created_thread(
         thread,
@@ -424,6 +427,19 @@ pub extern "system" fn CreateThread(
         return std::ptr::null_mut();
     }
     thread
+}
+
+/// `LARP_THREAD_CPU=1`: a title thread named by where it starts, `title
+/// @<address>`, for the layer's report of each thread's processor time (the
+/// title names few of its threads; the log says where the title is mapped).
+/// A name the title gives the thread later takes this one's place.
+fn name_title_thread(thread: *mut c_void, start: *const c_void) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if thread.is_null() || !*ON.get_or_init(|| std::env::var("LARP_THREAD_CPU").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let name: Vec<u16> = format!("title @{:x}", start as usize).encode_utf16().chain([0]).collect();
+    host!("kernel32.dll", "SetThreadDescription": extern "system" fn(*mut c_void, *const u16) -> i32)(thread, name.as_ptr());
 }
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the

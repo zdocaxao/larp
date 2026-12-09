@@ -5,7 +5,9 @@
 //! of the process's threads and a time query for each, every few seconds:
 //! nothing is counted while a frame runs.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -15,8 +17,119 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcessId, GetSystemTimes, GetThreadDescription,
-    GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThreadId, GetProcessAffinityMask, GetThreadTimes, OpenThread,
+    SetThreadAffinityMask, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
 };
+
+/// What a thread was seen doing, shown beside its name in the report.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Role {
+    Submit = 1,
+    Present = 2,
+    Record = 4,
+    Queue = 8,
+    FrameWait = 16,
+}
+
+const ROLE_NAMES: [&str; 5] = ["submits", "presents", "binds draws", "queue calls", "frame wait"];
+
+thread_local! {
+    static ROLES: Cell<u8> = const { Cell::new(0) };
+}
+
+/// The roles of every thread seen in one, by thread id.
+static ROLE_OF: Mutex<Option<HashMap<u32, u8>>> = Mutex::new(None);
+
+/// Notes that this thread does `r` (`LARP_THREAD_CPU=1`): a thread-local
+/// check, and a lock the first time only.
+#[inline]
+pub(crate) fn role(r: Role) {
+    if !on() {
+        return;
+    }
+    ROLES.with(|c| {
+        let had = c.get();
+        if had & r as u8 == 0 {
+            c.set(had | r as u8);
+            // SAFETY: a plain query.
+            let id = unsafe { GetCurrentThreadId() };
+            ROLE_OF.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, had | r as u8);
+        }
+    });
+}
+
+fn roles_text(bits: u8) -> String {
+    let names: Vec<&str> = ROLE_NAMES.iter().enumerate().filter(|(i, _)| bits >> i & 1 != 0).map(|(_, n)| *n).collect();
+    if names.is_empty() { String::new() } else { format!(" [{}]", names.join(", ")) }
+}
+
+/// `LARP_D3D_BACKGROUND`: what is done with the D3D12 runtime's background
+/// threads ("D3D Background Thread N", the driver's shader recompiles at
+/// idle priority, which take the hardware threads beside the title's):
+/// `off`, the runtime asked to stop that work and the threads held to one
+/// processor; `ab`, that and their usual state by turns, one report line
+/// each; anything else, nothing.
+fn background_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_D3D_BACKGROUND").as_deref().map(str::trim) {
+        Ok("off") => 1,
+        Ok("ab") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether the background threads are held now (`LARP_D3D_BACKGROUND`).
+static HELD: AtomicBool = AtomicBool::new(false);
+
+const BACKGROUND: &str = "D3D Background Thread";
+
+/// Holds the D3D12 runtime's background work (`hold`) or lets it run as
+/// usual: the runtime's background processing mode, and the affinity of
+/// its threads among `threads`.
+fn background(hold: bool, threads: &HashMap<u32, (u64, String)>) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+        D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+    };
+    use windows::core::Interface;
+    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    if let Some(host) = crate::host::host_if_initialized() {
+        let mode = if hold { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK } else { D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED };
+        let done = host
+            .device
+            .cast::<ID3D12Device6>()
+            // SAFETY: a mode and an action, no event or out value.
+            .and_then(|d| unsafe { d.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) });
+        SAID[usize::from(hold)].call_once(|| match &done {
+            Ok(()) => tracing::info!(hold, "threads: the D3D12 runtime's background processing mode set"),
+            Err(e) => tracing::info!(hold, "threads: the D3D12 runtime's background processing mode not set ({e}; stopping the work needs Windows' developer mode)"),
+        });
+    }
+    let (mut allowed, mut system) = (0usize, 0usize);
+    // SAFETY: our own process and two valid out pointers.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0 || allowed == 0 {
+        return;
+    }
+    // Held: the process's last processor alone.
+    let mask = if hold { 1usize << (usize::BITS - 1 - allowed.leading_zeros()) } else { allowed };
+    let mut set = 0;
+    for (&id, (_, name)) in threads {
+        if !name.starts_with(BACKGROUND) {
+            continue;
+        }
+        // SAFETY: a thread of ours opened to set its affinity, then closed.
+        unsafe {
+            let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+            if !thread.is_null() {
+                set += usize::from(SetThreadAffinityMask(thread, mask) != 0);
+                CloseHandle(thread);
+            }
+        }
+    }
+    HELD.store(hold, Relaxed);
+    tracing::info!("threads: D3D background threads {} from now ({set} threads' processors set)", if hold { "held to one processor" } else { "free" });
+}
 
 /// Whether `LARP_THREAD_CPU=1`.
 pub(crate) fn on() -> bool {
@@ -121,11 +234,13 @@ fn kind(name: &str) -> String {
     kind.trim_end_matches([' ', '#', '-', '_', '.']).to_owned()
 }
 
-/// At a report line: what each thread ran since the line before.
-pub(crate) fn report() {
+/// At a report line over `frames` frames: what each thread ran since the
+/// line before, and the submit path's places.
+pub(crate) fn report(frames: f64) {
     if !on() {
         return;
     }
+    crate::submitzones::account_line(frames);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let known = seen.as_ref().map(|s| &s.threads);
     let empty = HashMap::new();
@@ -165,11 +280,19 @@ pub(crate) fn report() {
         ran.len(),
         ran.iter().filter(|r| pct(r.1) > 5.0).count(),
     );
+    let roles = ROLE_OF.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     let busiest: Vec<String> = ran
         .iter()
         .take(18)
         .filter(|r| pct(r.1) >= 1.0)
-        .map(|&(id, t, name)| format!("{} #{id} {:.0}%", if name.is_empty() { "(no name)" } else { name }, pct(t)))
+        .map(|&(id, t, name)| {
+            format!(
+                "{}{} #{id} {:.0}%",
+                if name.is_empty() { "(no name)" } else { name },
+                roles_text(roles.get(&id).copied().unwrap_or(0)),
+                pct(t)
+            )
+        })
         .collect();
     tracing::info!("  threads by processor time: {}", busiest.join(", "));
     let mut kinds: Vec<(String, u64, usize, usize)> = Vec::new();
@@ -188,6 +311,26 @@ pub(crate) fn report() {
         .map(|(k, t, n, working)| format!("{k} x{n} ({working} working) {:.0}%", pct(*t)))
         .collect();
     tracing::info!("  threads by name: {}", by_kind.join(", "));
+    // The threads that bound draws, together.
+    let (mut binders, mut bound) = (0, 0);
+    for &(id, t, _) in &ran {
+        if roles.get(&id).is_some_and(|r| r & Role::Record as u8 != 0) {
+            (binders, bound) = (binders + 1, bound + t);
+        }
+    }
+    tracing::info!("  threads that bind draws: {binders}, {:.0}% together", pct(bound));
+    let mode = background_mode();
+    if mode != 0 {
+        let used: u64 = ran.iter().filter(|r| r.2.starts_with(BACKGROUND)).map(|r| r.1).sum();
+        let held = HELD.load(Relaxed);
+        tracing::info!(
+            "threads: D3D background threads were {} for the line above (LARP_D3D_BACKGROUND), {:.0}% together",
+            if held { "held" } else { "free" },
+            pct(used)
+        );
+        let hold = mode == 1 || !held;
+        background(hold, now);
+    }
 }
 
 #[cfg(test)]

@@ -15298,7 +15298,7 @@ impl Meter {
                 busy = busy_text(busy),
             );
             crate::draw::table_cache_line_ended();
-            crate::threadcpu::report();
+            crate::threadcpu::report(line_frames);
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 let line = card_memory_line(groups);
                 // Kept for the summary a crashed run ends with.

@@ -33,7 +33,7 @@ jobs:
           key: fast-znver3
 
       - name: Unit tests of the layer's own changes
-        run: cargo test -p larp-gpu --lib -- table_cache threadcpu
+        run: cargo test -p larp-gpu --lib -- table_cache threadcpu every_place_is_counted
 
       - name: Build
         run: cargo build --release -p larp

@@ -13,6 +13,8 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -87,6 +89,143 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// `LARP_THREAD_CPU=1`: the places this thread is in, innermost last,
+    /// each with when its time was last counted ([`account_line`]).
+    static TIMED: RefCell<Vec<(Place, Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The places and stages there are.
+const PLACES: usize = Place::FrameWait as usize + 1;
+
+/// `LARP_THREAD_CPU=1`: wall time in each place or stage (nanoseconds) and
+/// the times it was entered, on every thread, since the last report line.
+static PLACE_NS: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+static PLACE_N: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+fn counted(top: &mut (Place, Instant), now: Instant) {
+    PLACE_NS[top.0 as usize].fetch_add(now.duration_since(top.1).as_nanos() as u64, Relaxed);
+    top.1 = now;
+}
+
+/// Counts the time of the place this thread is in and enters `place`.
+fn timed_enter(place: Place) {
+    let now = Instant::now();
+    PLACE_N[place as usize].fetch_add(1, Relaxed);
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(top) = t.last_mut() {
+            counted(top, now);
+        }
+        t.push((place, now));
+    });
+    use crate::threadcpu::{Role, role};
+    match place {
+        Place::Lock => role(Role::Submit),
+        Place::Present => role(Role::Present),
+        Place::Queue => role(Role::Queue),
+        Place::FrameWait => role(Role::FrameWait),
+        _ => {}
+    }
+}
+
+/// Counts the time of the place this thread leaves; the one around it
+/// goes on.
+fn timed_leave() {
+    let now = Instant::now();
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some(mut top) = t.pop() {
+            counted(&mut top, now);
+        }
+        if let Some(outer) = t.last_mut() {
+            outer.1 = now;
+        }
+    });
+}
+
+fn label(place: Place) -> &'static str {
+    match place {
+        Place::Lock => "submit: the submission lock",
+        Place::Plan => "submit: plan_card_order",
+        Place::Blocked => "submit: late_blocked",
+        Place::Sweep => "submit: sweep",
+        Place::Begin => "submit: make_waiting",
+        Place::AskOnce => "submit: the write-watch asking",
+        Place::Steps => "submit: steps (copies, refreshes, fills)",
+        Place::Preludes => "submit: preludes",
+        Place::Flush => "submit: flushes",
+        Place::Snapshots => "submit: snapshots",
+        Place::PiecesSend => "submit: pieces_send",
+        Place::TextureSend => "submit: texture_send",
+        Place::SmallSend => "submit: small_send",
+        Place::CardBefore => "submit: card_before",
+        Place::Execute => "submit: execute and signal",
+        Place::After => "submit: after the send",
+        Place::Sync => "submit: waited-for submission",
+        Place::Queue => "the title's ExecuteCommandLists",
+        Place::Join => "execute_late: join the line",
+        Place::Most => "execute_late: the wait under 256 lists",
+        Place::Land => "land: lists reset",
+        Place::Release => "release_held",
+        Place::Present => "the title's present",
+        Place::Signal => "the title's queue Signal",
+        Place::Wait => "the title's queue Wait",
+        Place::FrameWait => "frame event wait",
+    }
+}
+
+const ALL: [Place; PLACES] = [
+    Place::Lock,
+    Place::Plan,
+    Place::Blocked,
+    Place::Sweep,
+    Place::Begin,
+    Place::AskOnce,
+    Place::Steps,
+    Place::Preludes,
+    Place::Flush,
+    Place::Snapshots,
+    Place::PiecesSend,
+    Place::TextureSend,
+    Place::SmallSend,
+    Place::CardBefore,
+    Place::Execute,
+    Place::After,
+    Place::Sync,
+    Place::Queue,
+    Place::Join,
+    Place::Most,
+    Place::Land,
+    Place::Release,
+    Place::Present,
+    Place::Signal,
+    Place::Wait,
+    Place::FrameWait,
+];
+
+/// `LARP_THREAD_CPU=1`, at a report line: the wall time of the submit
+/// path's places and stages per frame, on all threads together (a place's
+/// own time, not that of places entered inside it), the most first.
+pub(crate) fn account_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let mut by: Vec<(Place, f64, f64)> = ALL
+        .iter()
+        .map(|&p| {
+            let ns = PLACE_NS[p as usize].swap(0, Relaxed);
+            let n = PLACE_N[p as usize].swap(0, Relaxed);
+            (p, ns as f64 / 1e6 / frames, n as f64 / frames)
+        })
+        .collect();
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let text: Vec<String> = by
+        .iter()
+        .filter(|b| b.1 >= 0.05)
+        .take(14)
+        .map(|(p, ms, n)| format!("{} {ms:.2} ms ({n:.0}x)", label(*p)))
+        .collect();
+    tracing::info!("  submit path per frame (wall, all threads): {}", text.join(", "));
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +268,43 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Entered in [`TIMED`] (`LARP_THREAD_CPU=1`).
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let timed = crate::threadcpu::on();
+    if timed {
+        timed_enter(place);
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = crate::threadcpu::on();
+    if timed {
+        timed_enter(Place::Lock);
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            timed_leave();
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +319,16 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::threadcpu::on() {
+        let now = Instant::now();
+        PLACE_N[place as usize].fetch_add(1, Relaxed);
+        TIMED.with(|t| {
+            if let Some(top) = t.borrow_mut().last_mut() {
+                counted(top, now);
+                top.0 = place;
+            }
+        });
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +354,12 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+#[test]
+fn every_place_is_counted_under_its_own_number() {
+    for (i, p) in ALL.iter().enumerate() {
+        assert_eq!(*p as usize, i, "{}", label(*p));
+    }
 }

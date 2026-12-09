@@ -319,6 +319,15 @@ pub(crate) fn report(frames: f64) {
         }
     }
     tracing::info!("  threads that bind draws: {binders}, {:.0}% together", pct(bound));
+    if sample_on() {
+        let busiest: Vec<u32> = ran
+            .iter()
+            .filter(|r| !r.2.starts_with(BACKGROUND) && r.2 != "larp-sampler")
+            .take(2)
+            .map(|r| r.0)
+            .collect();
+        sample_report(&busiest, now);
+    }
     let mode = background_mode();
     if mode != 0 {
         let used: u64 = ran.iter().filter(|r| r.2.starts_with(BACKGROUND)).map(|r| r.1).sum();
@@ -349,4 +358,226 @@ fn reports_this_process_threads_with_their_times() {
     // SAFETY: a plain query.
     let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     assert!(all.contains_key(&me), "the calling thread is among the process's threads");
+}
+
+// Sampling the busiest threads (`LARP_THREAD_SAMPLE=1`, with
+// `LARP_THREAD_CPU=1`).
+//
+// A thread of the layer's own stops each of the two busiest threads of the
+// last report in turn, about a thousand times a second, reads where it is
+// (its instruction pointer, and the 512 bytes of stack above it) and lets it
+// go on at once: nothing is taken while a thread stands stopped but those
+// two kernel calls and a copy, so no lock it may hold is waited for. Where
+// it was is told at each report line by module (the title's images, mapped
+// by the layer, are no module of the host's), and every sixth line as the
+// most frequent places, with the nearest return address into the layer for
+// samples that were elsewhere (a host call, a wait), to be looked up in the
+// build's symbols.
+
+/// Whether `LARP_THREAD_SAMPLE=1`.
+fn sample_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var("LARP_THREAD_SAMPLE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The threads to sample, the busiest first (from the last report).
+static TARGETS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+struct Samples {
+    /// Since the last report line, by thread: instruction pointers.
+    line: HashMap<u32, Vec<u64>>,
+    /// Since the start, by thread and instruction pointer.
+    all: HashMap<(u32, u64), u32>,
+    /// Since the start, by thread, of samples outside the layer's image:
+    /// the nearest return address into it on the stack.
+    callers: HashMap<(u32, u64), u32>,
+    /// Since the start, samples by thread.
+    count: HashMap<u32, u64>,
+}
+
+static SAMPLES: Mutex<Option<Samples>> = Mutex::new(None);
+
+/// The layer's own image: its base and end.
+fn own_image() -> (u64, u64) {
+    static IMAGE: OnceLock<(u64, u64)> = OnceLock::new();
+    *IMAGE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+        // SAFETY: the process's own image and a sized out value.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let mut info: MODULEINFO = std::mem::zeroed();
+            if module.is_null() || GetModuleInformation(GetCurrentProcess(), module, &mut info, size_of::<MODULEINFO>() as u32) == 0 {
+                return (0, 0);
+            }
+            let base = info.lpBaseOfDll as u64;
+            (base, base + u64::from(info.SizeOfImage))
+        }
+    })
+}
+
+/// The host's modules of the process: base, end, name; by base.
+fn modules() -> Vec<(u64, u64, String)> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW, GetModuleInformation, MODULEINFO};
+    let mut out = Vec::new();
+    // SAFETY: our own process, sized buffers and out values.
+    unsafe {
+        let process = GetCurrentProcess();
+        let mut handles: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
+        let mut needed = 0u32;
+        if EnumProcessModules(process, handles.as_mut_ptr(), (handles.len() * size_of::<HMODULE>()) as u32, &mut needed) == 0 {
+            return out;
+        }
+        handles.truncate((needed as usize / size_of::<HMODULE>()).min(handles.len()));
+        for &m in &handles {
+            let mut info: MODULEINFO = std::mem::zeroed();
+            if GetModuleInformation(process, m, &mut info, size_of::<MODULEINFO>() as u32) == 0 {
+                continue;
+            }
+            let mut name = [0u16; 260];
+            let n = GetModuleBaseNameW(process, m, name.as_mut_ptr(), name.len() as u32) as usize;
+            let base = info.lpBaseOfDll as u64;
+            out.push((base, base + u64::from(info.SizeOfImage), String::from_utf16_lossy(&name[..n.min(name.len())])));
+        }
+    }
+    out.sort_by_key(|m| m.0);
+    out
+}
+
+fn module_of(modules: &[(u64, u64, String)], at: u64) -> Option<&(u64, u64, String)> {
+    let i = modules.partition_point(|m| m.0 <= at);
+    modules[..i].last().filter(|m| at < m.1)
+}
+
+/// `at` as `module+offset`, or as itself outside every host module.
+fn placed(modules: &[(u64, u64, String)], at: u64) -> String {
+    match module_of(modules, at) {
+        Some((base, _, name)) => format!("{name}+{:x}", at - base),
+        None => format!("{at:#x}"),
+    }
+}
+
+#[repr(C, align(16))]
+struct Context(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+
+fn start_sampler() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-sampler".into()).spawn(sampler);
+    });
+}
+
+fn sampler() {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory};
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
+    let (own_base, own_end) = own_image();
+    let mut handles: HashMap<u32, HANDLE> = HashMap::new();
+    // SAFETY: a plain value, filled by the kernel.
+    let mut context: Box<Context> = Box::new(unsafe { std::mem::zeroed() });
+    let mut stack = [0u64; 64];
+    let mut taken: Vec<(u32, u64, u64)> = Vec::with_capacity(8);
+    loop {
+        std::thread::sleep(std::time::Duration::from_micros(1000));
+        let targets: Vec<u32> = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        taken.clear();
+        for &id in &targets {
+            let thread = *handles.entry(id).or_insert_with(|| {
+                // SAFETY: a thread of ours, opened to stop it and read where it is.
+                unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, 0, id) }
+            });
+            if thread.is_null() {
+                continue;
+            }
+            context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+            let mut read = 0usize;
+            // SAFETY: the thread is stopped for two kernel calls and a copy
+            // of its own stack memory (read through the kernel, which fails
+            // rather than faults past the stack's end), and let go at once.
+            let (rip, caller) = unsafe {
+                if SuspendThread(thread) == u32::MAX {
+                    continue;
+                }
+                let got = GetThreadContext(thread, &mut context.0) != 0;
+                if got {
+                    let rsp = context.0.Rsp;
+                    if ReadProcessMemory(GetCurrentProcess(), rsp as *const _, stack.as_mut_ptr().cast(), size_of_val(&stack), &mut read) == 0 {
+                        read = 0;
+                    }
+                }
+                ResumeThread(thread);
+                if !got {
+                    continue;
+                }
+                let rip = context.0.Rip;
+                let inside = |a: u64| own_base <= a && a < own_end;
+                let caller = if inside(rip) { 0 } else { stack[..read / 8].iter().copied().find(|&a| inside(a)).unwrap_or(0) };
+                (rip, caller)
+            };
+            taken.push((id, rip, caller));
+        }
+        if taken.is_empty() {
+            continue;
+        }
+        let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = samples.get_or_insert_with(Samples::default);
+        for &(id, rip, caller) in &taken {
+            s.line.entry(id).or_default().push(rip);
+            *s.all.entry((id, rip)).or_default() += 1;
+            if caller != 0 {
+                *s.callers.entry((id, caller)).or_default() += 1;
+            }
+            *s.count.entry(id).or_default() += 1;
+        }
+    }
+}
+
+/// At a report line: where the sampled threads were since the line before,
+/// by module; every sixth line, the most frequent places since the start.
+fn sample_report(busiest: &[u32], names: &HashMap<u32, (u64, String)>) {
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = busiest.to_vec();
+    start_sampler();
+    let modules = modules();
+    let (own_base, own_end) = own_image();
+    let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = samples.as_mut() else {
+        return;
+    };
+    let name = |id: u32| names.get(&id).map_or("", |n| n.1.as_str()).to_owned();
+    for (id, rips) in std::mem::take(&mut s.line) {
+        let mut by: Vec<(String, usize)> = Vec::new();
+        for rip in &rips {
+            let m = if own_base <= *rip && *rip < own_end {
+                "the layer (larp.exe)".to_owned()
+            } else {
+                module_of(&modules, *rip).map_or_else(|| "no host module (the title's images)".to_owned(), |m| m.2.clone())
+            };
+            match by.iter_mut().find(|b| b.0 == m) {
+                Some(b) => b.1 += 1,
+                None => by.push((m, 1)),
+            }
+        }
+        by.sort_by_key(|b| std::cmp::Reverse(b.1));
+        let text: Vec<String> = by.iter().take(8).map(|(m, n)| format!("{m} {:.0}%", *n as f64 * 100.0 / rips.len() as f64)).collect();
+        tracing::info!("  samples of {} #{id} ({} samples): {}", name(id), rips.len(), text.join(", "));
+    }
+    if LINES.fetch_add(1, Relaxed) % 6 != 5 {
+        return;
+    }
+    tracing::info!("  sampling: the layer's image at {own_base:#x}; host modules: {}", modules.len());
+    for (&id, &total) in &s.count {
+        let mut top: Vec<(u64, u32)> = s.all.iter().filter(|((t, _), _)| *t == id).map(|((_, rip), n)| (*rip, *n)).collect();
+        top.sort_by_key(|t| std::cmp::Reverse(t.1));
+        let text: Vec<String> =
+            top.iter().take(40).map(|(rip, n)| format!("{} {:.1}%", placed(&modules, *rip), f64::from(*n) * 100.0 / total as f64)).collect();
+        tracing::info!("  sampled places of {} #{id} since the start ({total} samples): {}", name(id), text.join(", "));
+        let mut callers: Vec<(u64, u32)> = s.callers.iter().filter(|((t, _), _)| *t == id).map(|((_, a), n)| (*a, *n)).collect();
+        callers.sort_by_key(|t| std::cmp::Reverse(t.1));
+        let text: Vec<String> =
+            callers.iter().take(30).map(|(a, n)| format!("larp.exe+{:x} {:.1}%", a - own_base, f64::from(*n) * 100.0 / total as f64)).collect();
+        tracing::info!("  the nearest return into the layer, of samples outside it, {} #{id}: {}", name(id), text.join(", "));
+    }
 }

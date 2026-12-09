@@ -45,6 +45,9 @@ jobs:
           sha=$(git rev-parse --short HEAD)
           mkdir -p "$RUNNER_TEMP/pub"
           cp target/release/larp.exe "$RUNNER_TEMP/pub/larp.exe"
+          # The symbols, to look up sampled addresses (compressed; kept off
+          # the user's folder).
+          if [ -f target/release/larp.pdb ]; then gzip -9 -c target/release/larp.pdb > "$RUNNER_TEMP/pub/larp.pdb.gz"; ls -la "$RUNNER_TEMP/pub"; fi
           cd "$RUNNER_TEMP/pub"
           sha256sum larp.exe > larp.exe.sha256
           printf 'source %s\nbranch %s\nflags %s lto=fat codegen-units=1\n' "$GITHUB_SHA" "$GITHUB_REF_NAME" "$RUSTFLAGS" > BUILD.txt

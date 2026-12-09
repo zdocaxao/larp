@@ -248,9 +248,24 @@ fn kind(name: &str) -> String {
     kind.trim_end_matches([' ', '#', '-', '_', '.']).to_owned()
 }
 
-/// At a report line over `frames` frames: what each thread ran since the
-/// line before, and the submit path's places.
-pub(crate) fn report(frames: f64) {
+/// What else is done at each report line, right after the frame-rate line
+/// (`larp-hle`: a title setting measured by turns, `LARP_SETTING_AB`).
+static ON_LINE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what is done at each report line, after the frame-rate line.
+pub fn on_line_ended(f: fn()) {
+    let _ = ON_LINE.set(f);
+}
+
+pub(crate) fn line_ended() {
+    if let Some(f) = ON_LINE.get() {
+        f();
+    }
+}
+
+/// At a report line over `frames` frames of `draws` draws each: what each
+/// thread ran since the line before, and the submit path's places.
+pub(crate) fn report(frames: f64, draws: f64) {
     if !on() {
         return;
     }
@@ -336,7 +351,7 @@ pub(crate) fn report(frames: f64) {
     audio_priority_line(&roles);
     if sample_on() {
         let busy: Vec<u32> = ran.iter().filter(|r| r.2 != "larp-sampler" && pct(r.1) >= 5.0).take(40).map(|r| r.0).collect();
-        sample_report(&busy, now);
+        sample_report(&busy, now, draws >= 1500.0);
     }
     let mode = background_mode();
     if mode != 0 {
@@ -443,7 +458,7 @@ const AT_A_TICK: usize = 6;
 struct Samples {
     /// Since the last report line, by thread: instruction pointers.
     line: HashMap<u32, Vec<u64>>,
-    /// Since the start, by thread and instruction pointer.
+    /// Since the start, lines of play only, by thread and instruction pointer.
     all: HashMap<(u32, u64), u32>,
     /// Since the start, samples by thread.
     count: HashMap<u32, u64>,
@@ -543,8 +558,6 @@ fn sampler() {
         let s = samples.get_or_insert_with(Samples::default);
         for &(id, rip) in &taken {
             s.line.entry(id).or_default().push(rip);
-            *s.all.entry((id, rip)).or_default() += 1;
-            *s.count.entry(id).or_default() += 1;
         }
     }
 }
@@ -552,7 +565,7 @@ fn sampler() {
 /// At a report line: the threads to sample next (`targets`, the busiest
 /// first), where the busiest were since the line before by module, and
 /// every sixth line the file of places.
-fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>) {
+fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: bool) {
     static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     *TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = targets.to_vec();
     start_sampler();
@@ -563,6 +576,15 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>) {
     };
     let name = |id: u32| names.get(&id).map_or("", |n| n.1.as_str()).to_owned();
     let line = std::mem::take(&mut s.line);
+    // Only lines of play are kept (a world drawn: menus and loading left out).
+    if playing {
+        for (&id, rips) in &line {
+            for &rip in rips {
+                *s.all.entry((id, rip)).or_default() += 1;
+            }
+            *s.count.entry(id).or_default() += rips.len() as u64;
+        }
+    }
     for &id in targets.iter().take(3) {
         let Some(rips) = line.get(&id) else {
             continue;
@@ -595,9 +617,7 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>) {
         let _ = writeln!(text, "thread {id} {total} {}{}", name(id), roles_text(roles));
     }
     for (&(id, rip), &n) in &s.all {
-        if n > 1 {
-            let _ = writeln!(text, "{id} {rip:x} {n}");
-        }
+        let _ = writeln!(text, "{id} {rip:x} {n}");
     }
     match std::fs::write(&path, text) {
         Ok(()) => tracing::info!("  sampling: places written to {}", path.display()),

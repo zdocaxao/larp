@@ -320,6 +320,18 @@ impl crate::host::Reuse for Views {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires D3D12; a real host list"]
+fn keep_says_first_once_per_list() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let object = list.list.clone();
+    assert!(list.keep(&object), "the first hold since the list's reset");
+    assert!(!list.keep(&object), "held already: a pipeline bound again is not named again");
+    list.close();
+    list.release();
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
 fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let list = crate::host::host().unwrap().new_list().unwrap();
@@ -3391,13 +3403,15 @@ impl State {
                 unsafe { l.SetPipelineState(&p.pso) };
             }
             self.host_pipeline = p.pso.as_raw() as usize;
-            {
-                let _z = larp_tracy::zone_fine!("pso: list's pipeline names");
+            // The title may release the pipeline before it submits the list.
+            // Its name is noted (for reports of slow submissions) once per
+            // list: at the list's first hold of it, as both are cleared at the
+            // list's reset. A pipeline bound again skips the names' lock and
+            // string compares.
+            let _z = larp_tracy::zone_fine!("pso: list keeps pipeline and root, names it once");
+            if list.keep(&p.pso) {
                 list.used_pipeline(&p.name);
             }
-            // The title may release the pipeline before it submits the list.
-            let _z = larp_tracy::zone_fine!("pso: list keeps pipeline and root");
-            list.keep(&p.pso);
             list.keep(&p.root);
         }
         drop(zone_pso);

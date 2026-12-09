@@ -77,6 +77,7 @@ pub mod device;
 mod draw;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
+mod threadcpu;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

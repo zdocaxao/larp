@@ -1084,18 +1084,46 @@ const BUILT_KEEP_BYTES: usize = 4 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
 
-/// `LARP_TABLE_CACHE=1`: a transient table filled with the very records of
-/// a table whose list was built in the same standing window takes that
-/// list ([`TableCache`]).
-fn table_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_TABLE_CACHE").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("descriptor tables: LARP_TABLE_CACHE=1, whole transient tables' lists reused in their window");
+/// `LARP_TABLE_CACHE`: `1`, a transient table filled with the very records
+/// of a table whose list was built in the same standing window takes that
+/// list ([`TableCache`]); `ab`, the same on and off by turns, a report
+/// line's time each ([`table_cache_line_ended`]), to measure it in one run.
+fn table_cache_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_TABLE_CACHE").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok(v) if v.eq_ignore_ascii_case("ab") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                ab = mode == 2,
+                "descriptor tables: LARP_TABLE_CACHE, whole transient tables' lists reused in their window"
+            );
         }
-        on
+        mode
     })
+}
+
+/// With `LARP_TABLE_CACHE=ab`: whether the cache is on now.
+static TABLE_CACHE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn table_cache_on() -> bool {
+    match table_cache_mode() {
+        0 => false,
+        1 => true,
+        _ => TABLE_CACHE_NOW.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// At a report line, with `LARP_TABLE_CACHE=ab`: says whether the cache was
+/// on for the line just logged and turns it the other way for the next.
+pub(crate) fn table_cache_line_ended() {
+    if table_cache_mode() == 2 {
+        let was = TABLE_CACHE_NOW.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!("descriptor tables: the table cache was {} for the line above (LARP_TABLE_CACHE=ab)", if was { "on" } else { "off" });
+    }
 }
 
 /// The window a list of [`TableCache`] stands in, as a built list stands

@@ -1178,6 +1178,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    crate::causal::at(crate::causal::Point::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

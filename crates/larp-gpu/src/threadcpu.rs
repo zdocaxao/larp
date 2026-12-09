@@ -595,6 +595,50 @@ fn module_of(modules: &[(u64, u64, String)], at: u64) -> Option<&(u64, u64, Stri
     modules[..i].last().filter(|m| at < m.1)
 }
 
+/// The code section (`.text`) of the image at `base`: start and end.
+fn text_of(base: u64) -> (u64, u64) {
+    if base == 0 {
+        return (0, 0);
+    }
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, the
+    // file header's section count at +6 and optional header size at +20,
+    // and 40-byte section headers after the optional header.
+    unsafe {
+        let nt = base + u64::from(((base + 0x3c) as *const u32).read_unaligned());
+        let sections = u64::from(((nt + 6) as *const u16).read_unaligned());
+        let optional = u64::from(((nt + 20) as *const u16).read_unaligned());
+        let first = nt + 24 + optional;
+        for i in 0..sections.min(96) {
+            let h = first + i * 40;
+            let name = (h as *const [u8; 8]).read_unaligned();
+            if name.starts_with(b".text") {
+                let size = u64::from(((h + 8) as *const u32).read_unaligned());
+                let at = u64::from(((h + 12) as *const u32).read_unaligned());
+                return (base + at, base + at + size);
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Whether `a` is a return address into `code`: in it, and the bytes
+/// before it a call (direct, through a register or through memory).
+fn return_into(code: (u64, u64), a: u64) -> bool {
+    if a < code.0 + 7 || a >= code.1 {
+        return false;
+    }
+    // SAFETY: seven bytes of the layer's own mapped code section.
+    let b = unsafe { ((a - 7) as *const [u8; 7]).read_unaligned() };
+    b[2] == 0xe8
+        || (b[1] == 0xff && b[2] == 0x15)
+        || (b[5] == 0xff && (b[6] & 0xf8) == 0xd0)
+        || (b[5] == 0xff && (b[6] & 0xf8) == 0x10)
+        || (b[4] == 0xff && (b[5] & 0xf8) == 0x50)
+        || (b[3] == 0xff && (b[4] & 0xf8) == 0x50)
+        || (b[1] == 0xff && (b[2] & 0xf8) == 0x90)
+        || (b[0] == 0xff && (b[1] & 0xf8) == 0x90)
+}
+
 #[repr(C, align(16))]
 struct Context(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
 
@@ -616,9 +660,10 @@ fn sampler() {
     let mut next = 0usize;
     let (ntdll, ntdll_end) = image_of(Some("ntdll.dll"));
     let (own, own_end) = image_of(None);
+    let code = text_of(own);
     let mut title = (0u64, 0u64);
     let mut ticks = 0u64;
-    let mut stack = [0u64; 96];
+    let mut stack = [0u64; 256];
     loop {
         if title.0 == 0 && ticks % 1000 == 0 {
             title = modules()
@@ -667,7 +712,7 @@ fn sampler() {
                 context.0.Rip
             };
             let mut under = [0u64; 3];
-            for (slot, a) in under.iter_mut().zip(stack[..read / 8].iter().copied().filter(|a| (own..own_end).contains(a))) {
+            for (slot, a) in under.iter_mut().zip(stack[..read / 8].iter().copied().filter(|&a| return_into(code, a))) {
                 *slot = a;
             }
             // A thread stopped just past a `syscall` in the system's library

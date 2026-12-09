@@ -79,6 +79,7 @@ mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod threadcpu;
 mod copybench;
+mod causal;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

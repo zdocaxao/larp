@@ -5663,6 +5663,7 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
+            let _z = larp_tracy::zone_fine!("stand: build (list not standing)");
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -5805,6 +5806,7 @@ impl State {
             // whose work this build did.)
         }
         if built.counts.moved != now.moved {
+            let _z = larp_tracy::zone_fine!("stand: retake (a staged slot moved)");
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
@@ -5843,6 +5845,7 @@ impl State {
             return Some(());
         }
         if built.counts != now {
+            let _z = larp_tracy::zone_fine!("stand: counts moved (owed again)");
             // What lasted until a count that moved is owed again: bits
             // emptied, a write lock on a buffer object opened.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
@@ -5872,6 +5875,7 @@ impl State {
             }
             return Some(());
         }
+        let _z_owed = larp_tracy::zone_fine!("stand: owed work");
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;

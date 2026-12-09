@@ -1177,6 +1177,13 @@ fn table_key(layout: u64, records: &[Option<[u64; 4]>]) -> u64 {
 }
 
 impl TableCache {
+    /// Forgets every list, at a list's reset; keeps the vectors' room.
+    fn forget(&mut self) {
+        self.window = None;
+        self.by_key.clear();
+        self.used = 0;
+    }
+
     /// Empties the cache if `window` is not its window.
     fn enter(&mut self, window: CacheWindow) {
         if self.window != Some(window) {
@@ -2753,6 +2760,7 @@ impl State {
             table_slots,
             persistent,
             built_pool,
+            table_cache,
             lent,
             singles,
             list_views,
@@ -2820,6 +2828,8 @@ impl State {
             }
         }
         persistent.reuse();
+        // (Its lists' words lie in the list's scratch memory.)
+        table_cache.forget();
         if let Some(b) = lent.as_mut() {
             b.reuse();
         }

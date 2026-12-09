@@ -3345,6 +3345,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         let zone_setup = larp_tracy::zone_fine!("bind: heaps, root, pipeline");
+        let zone_heaps = larp_tracy::zone_fine!("setup: SetDescriptorHeaps (when changed)");
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3366,6 +3367,8 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+        drop(zone_heaps);
+        let zone_root = larp_tracy::zone_fine!("setup: root signature (when changed)");
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
@@ -3377,6 +3380,8 @@ impl State {
                 }
             }
         });
+        drop(zone_root);
+        let zone_pso = larp_tracy::zone_fine!("setup: SetPipelineState (when changed)");
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
@@ -3388,6 +3393,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        drop(zone_pso);
         drop(zone_setup);
         for stage in &p.stages {
             let t = stage.translated();
@@ -5333,6 +5339,7 @@ impl State {
             once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             return None;
         };
+        let zone_begin = larp_tracy::zone_fine!("tables: begin (live, seen, counts)");
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
@@ -5359,6 +5366,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        drop(zone_begin);
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5421,10 +5429,13 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            let zone_stand = larp_tracy::zone_fine!("tables: stand (build or check a table's list)");
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            drop(zone_stand);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            let _zone_own = larp_tracy::zone_fine!("tables: twins and byte views (own lists)");
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             let twins = if table_plan.half_dwords.is_empty() {
@@ -5511,6 +5522,7 @@ impl State {
                 }
             }
         }
+        let _zone_put = larp_tracy::zone_fine!("tables: put and place lists in scratch");
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {

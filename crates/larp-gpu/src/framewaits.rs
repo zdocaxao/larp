@@ -52,9 +52,13 @@ pub(crate) enum Call {
     /// A wait for a frame event that blocks (the flip event before each
     /// present).
     EventWait,
+    /// A list's `Close`.
+    Close,
+    /// A list's `Reset`.
+    Reset,
 }
 
-const CALLS: usize = 6;
+const CALLS: usize = 8;
 const NAMES: [&str; CALLS] = [
     "ExecuteCommandLists",
     "a queue's Signal",
@@ -62,6 +66,8 @@ const NAMES: [&str; CALLS] = [
     "the present",
     "polls of a frame event",
     "blocking waits for a frame event",
+    "a list's Close",
+    "a list's Reset",
 ];
 
 /// Something the title's threads do in a frame, placed in the frame by

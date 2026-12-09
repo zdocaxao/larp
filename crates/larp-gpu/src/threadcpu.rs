@@ -55,7 +55,7 @@ static ROLE_OF: Mutex<Option<HashMap<u32, u8>>> = Mutex::new(None);
 /// check, and a lock the first time only.
 #[inline]
 pub(crate) fn role(r: Role) {
-    if !on() {
+    if !on() && record_priority_mode().is_none() {
         return;
     }
     role_always(r);
@@ -263,11 +263,133 @@ pub(crate) fn line_ended() {
         f();
     }
     // The priorities asked for, with or without the report of threads.
-    if audio_priority_mode().is_some() || submit_priority_mode().is_some() {
+    if audio_priority_mode().is_some() || submit_priority_mode().is_some() || record_priority_mode().is_some() {
         let roles = ROLE_OF.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
         audio_priority_line(&roles);
         submit_priority_line(&roles);
+        record_priority_line(&roles);
     }
+}
+
+/// `LARP_RECORD_PRIORITY=[ab]<render>[,<others>]`: the priority (-2 to 2)
+/// of the title's render thread (the thread that closes the most lists:
+/// the causal test, `LARP_CAUSAL`, found the frame waits on its lists
+/// one after another) and of its other recording threads; `ab`: those and
+/// 0 by turns, one report line each.
+fn record_priority_mode() -> Option<(bool, i32, i32)> {
+    static MODE: OnceLock<Option<(bool, i32, i32)>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let text = std::env::var("LARP_RECORD_PRIORITY").ok()?;
+        let parsed = parse_record_priority(&text);
+        match parsed {
+            Some((ab, render, others)) => {
+                tracing::info!(render, others, ab, "threads: the title's recording threads' priority (LARP_RECORD_PRIORITY)");
+            }
+            None => tracing::warn!("LARP_RECORD_PRIORITY={text:?} not understood ([ab]<render>[,<others>])"),
+        }
+        parsed
+    })
+}
+
+fn parse_record_priority(text: &str) -> Option<(bool, i32, i32)> {
+    let text = text.trim();
+    let (ab, rest) = match text.strip_prefix("ab") {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let mut parts = rest.split(',');
+    let render = parts.next()?.trim().parse::<i32>().ok()?.clamp(-2, 2);
+    let others = match parts.next() {
+        Some(o) => o.trim().parse::<i32>().ok()?.clamp(-2, 2),
+        None => 0,
+    };
+    parts.next().is_none().then_some((ab, render, others))
+}
+
+thread_local! {
+    /// This thread's list closes not yet added to [`CLOSES`].
+    static CLOSED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Since the last report line: list closes by thread, in steps of 16.
+static CLOSES: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
+
+/// A title list was closed on this thread.
+#[inline]
+pub(crate) fn list_closed() {
+    if record_priority_mode().is_none() {
+        return;
+    }
+    CLOSED.with(|c| {
+        let n = c.get() + 1;
+        if n < 16 {
+            c.set(n);
+            return;
+        }
+        c.set(0);
+        // SAFETY: a plain query.
+        let id = unsafe { GetCurrentThreadId() };
+        *CLOSES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(id).or_default() += 16;
+    });
+}
+
+/// The render thread now, and the priorities the recording threads have.
+static RECORD_NOW: Mutex<(u32, i32, i32)> = Mutex::new((0, 0, 0));
+
+fn record_priority_line(roles: &HashMap<u32, u8>) {
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    let Some((ab, render, others)) = record_priority_mode() else {
+        return;
+    };
+    let closes = CLOSES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let total: u64 = closes.values().sum();
+    let busiest = closes.iter().max_by_key(|c| *c.1).map(|(&id, &n)| (id, n));
+    let mut now = RECORD_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    let (had_render, had_r, had_o) = *now;
+    let (next_r, next_o) = if ab && (had_r, had_o) != (0, 0) { (0, 0) } else { (render, others) };
+    let render_id = busiest.map_or(had_render, |b| b.0);
+    let set_one = |id: u32, p: i32| -> bool {
+        // SAFETY: a thread of ours opened to set its priority, then closed.
+        unsafe {
+            let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
+            if thread.is_null() {
+                return false;
+            }
+            let ok = SetThreadPriority(thread, p) != 0;
+            CloseHandle(thread);
+            ok
+        }
+    };
+    let mut set = 0usize;
+    for (&id, &bits) in roles {
+        if bits & Role::Record as u8 == 0 {
+            continue;
+        }
+        let p = if id == render_id { next_r } else { next_o };
+        set += usize::from(set_one(id, p));
+    }
+    if render_id != 0 && roles.get(&render_id).is_none_or(|b| b & Role::Record as u8 == 0) {
+        set += usize::from(set_one(render_id, next_r));
+    }
+    if had_render != 0 && had_render != render_id && roles.get(&had_render).is_none_or(|b| b & Role::Record as u8 == 0) {
+        set_one(had_render, 0);
+    }
+    *now = (render_id, next_r, next_o);
+    let share = busiest.map_or(0.0, |b| b.1 as f64 * 100.0 / total.max(1) as f64);
+    tracing::info!(
+        "threads: recording threads had {} for the line above (LARP_RECORD_PRIORITY); the render thread #{render_id} closed {share:.0}% of the lists; render {next_r}, others {next_o} from now, {set} set",
+        if (had_r, had_o) == (0, 0) { "normal priority".to_owned() } else { format!("priority render {had_r} others {had_o}") },
+    );
+}
+
+#[test]
+fn record_priority_reads_render_and_others() {
+    assert_eq!(parse_record_priority("ab2"), Some((true, 2, 0)));
+    assert_eq!(parse_record_priority("ab2,1"), Some((true, 2, 1)));
+    assert_eq!(parse_record_priority("1"), Some((false, 1, 0)));
+    assert_eq!(parse_record_priority("ab9,-9"), Some((true, 2, -2)));
+    assert_eq!(parse_record_priority("x"), None);
+    assert_eq!(parse_record_priority("ab1,2,3"), None);
 }
 
 /// At a report line over `frames` frames of `draws` draws each: what each
@@ -533,8 +655,10 @@ struct Samples {
     /// Since the start, lines of play only: those.
     slices: HashMap<(u32, u8), [u32; 4]>,
     /// Since the start, lines of play only: the three return addresses
-    /// together, by thread.
-    chains: HashMap<(u32, [u64; 3]), u32>,
+    /// together, by thread and the sample's kind (as in `line_slices`).
+    chains: HashMap<(u32, u8, [u64; 3]), u32>,
+    /// Since the last report line: those.
+    line_chains: HashMap<(u32, u8, [u64; 3]), u32>,
 }
 
 /// The slices of the frame the samples are counted by, and their
@@ -699,7 +823,7 @@ fn sampler() {
                     continue;
                 }
                 let got = GetThreadContext(thread, &mut context.0) != 0;
-                if got && (ntdll..ntdll_end).contains(&context.0.Rip) {
+                if got {
                     let rsp = context.0.Rsp;
                     if ReadProcessMemory(GetCurrentProcess(), rsp as *const _, stack.as_mut_ptr().cast(), size_of_val(&stack), &mut read) == 0 {
                         read = 0;
@@ -739,7 +863,10 @@ fn sampler() {
         for &(id, rip, under, class) in &taken {
             s.line.entry(id).or_default().push(rip);
             if under[0] != 0 {
-                s.line_under.entry(id).or_default().push(under);
+                if class == 0 {
+                    s.line_under.entry(id).or_default().push(under);
+                }
+                *s.line_chains.entry((id, class as u8, under)).or_default() += 1;
             }
             s.line_slices.entry((id, slice)).or_default()[class] += 1;
         }
@@ -762,6 +889,7 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
     let line = std::mem::take(&mut s.line);
     let line_under = std::mem::take(&mut s.line_under);
     let line_slices = std::mem::take(&mut s.line_slices);
+    let line_chains = std::mem::take(&mut s.line_chains);
     // Only lines of play are kept (a world drawn: menus and loading left out).
     if playing {
         for (key, counts) in line_slices {
@@ -775,8 +903,10 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
                 for &a in under.iter().filter(|a| **a != 0) {
                     *s.under.entry((id, a)).or_default() += 1;
                 }
-                *s.chains.entry((id, *under)).or_default() += 1;
             }
+        }
+        for (key, n) in line_chains {
+            *s.chains.entry(key).or_default() += n;
         }
         for (&id, rips) in &line {
             for &rip in rips {
@@ -822,8 +952,8 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
     for (&(id, a), &n) in &s.under {
         let _ = writeln!(text, "under {id} {a:x} {n}");
     }
-    for (&(id, [a, b, c]), &n) in &s.chains {
-        let _ = writeln!(text, "chain {id} {a:x} {b:x} {c:x} {n}");
+    for (&(id, class, [a, b, c]), &n) in &s.chains {
+        let _ = writeln!(text, "chain {id} {a:x} {b:x} {c:x} {n} {class}");
     }
     for (&(id, slice), c) in &s.slices {
         let _ = writeln!(text, "slice {id} {slice} {} {} {} {}", c[0], c[1], c[2], c[3]);

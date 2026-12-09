@@ -532,6 +532,9 @@ struct Samples {
     line_slices: HashMap<(u32, u8), [u32; 4]>,
     /// Since the start, lines of play only: those.
     slices: HashMap<(u32, u8), [u32; 4]>,
+    /// Since the start, lines of play only: the three return addresses
+    /// together, by thread.
+    chains: HashMap<(u32, [u64; 3]), u32>,
 }
 
 /// The slices of the frame the samples are counted by, and their
@@ -727,6 +730,7 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
                 for &a in under.iter().filter(|a| **a != 0) {
                     *s.under.entry((id, a)).or_default() += 1;
                 }
+                *s.chains.entry((id, *under)).or_default() += 1;
             }
         }
         for (&id, rips) in &line {
@@ -772,6 +776,9 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
     }
     for (&(id, a), &n) in &s.under {
         let _ = writeln!(text, "under {id} {a:x} {n}");
+    }
+    for (&(id, [a, b, c]), &n) in &s.chains {
+        let _ = writeln!(text, "chain {id} {a:x} {b:x} {c:x} {n}");
     }
     for (&(id, slice), c) in &s.slices {
         let _ = writeln!(text, "slice {id} {slice} {} {} {} {}", c[0], c[1], c[2], c[3]);

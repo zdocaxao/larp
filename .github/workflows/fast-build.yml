@@ -1,0 +1,52 @@
+name: Fast build (Zen 3)
+
+# Builds larp.exe for the owner's own PC (AMD Ryzen 5 5600G, Zen 3):
+# release code generation with target-cpu=znver3, fat LTO and one codegen
+# unit. The exe is pushed to a `builds-<branch>` branch, so it can be fetched
+# with git (artifact downloads go through blob storage).
+on:
+  push:
+    branches: ['fast-*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fast-build:
+    name: Windows Zen 3 build
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -C target-cpu=znver3
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: fast-znver3
+
+      - name: Build
+        run: cargo build --release -p larp
+
+      - name: Publish the exe to builds-${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --short HEAD)
+          mkdir -p "$RUNNER_TEMP/pub"
+          cp target/release/larp.exe "$RUNNER_TEMP/pub/larp.exe"
+          cd "$RUNNER_TEMP/pub"
+          sha256sum larp.exe > larp.exe.sha256
+          printf 'source %s\nbranch %s\nflags %s lto=fat codegen-units=1\n' "$GITHUB_SHA" "$GITHUB_REF_NAME" "$RUSTFLAGS" > BUILD.txt
+          git init -q
+          git checkout -q -b "builds-$GITHUB_REF_NAME"
+          git add .
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "larp.exe from $sha ($GITHUB_REF_NAME)"
+          git push -qf "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/builds-$GITHUB_REF_NAME"

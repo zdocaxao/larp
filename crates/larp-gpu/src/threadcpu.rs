@@ -462,6 +462,29 @@ struct Samples {
     all: HashMap<(u32, u64), u32>,
     /// Since the start, samples by thread.
     count: HashMap<u32, u64>,
+    /// Since the last report line, of samples in the system's library
+    /// (a wait, most of them): the first three return addresses into the
+    /// layer found on the stack, by thread.
+    line_under: HashMap<u32, Vec<[u64; 3]>>,
+    /// Since the start, lines of play only: those addresses, by thread.
+    under: HashMap<(u32, u64), u32>,
+}
+
+/// An image's base and end (`ntdll.dll`; the layer's own).
+fn image_of(name: Option<&str>) -> (u64, u64) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
+    let wide: Option<Vec<u16>> = name.map(|n| n.encode_utf16().chain([0]).collect());
+    // SAFETY: a loaded image and a sized out value.
+    unsafe {
+        let module = GetModuleHandleW(wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()));
+        let mut info: MODULEINFO = std::mem::zeroed();
+        if module.is_null() || GetModuleInformation(GetCurrentProcess(), module, &mut info, size_of::<MODULEINFO>() as u32) == 0 {
+            return (0, 0);
+        }
+        let base = info.lpBaseOfDll as u64;
+        (base, base + u64::from(info.SizeOfImage))
+    }
 }
 
 static SAMPLES: Mutex<Option<Samples>> = Mutex::new(None);
@@ -512,13 +535,16 @@ fn start_sampler() {
 
 fn sampler() {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_CONTROL_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_CONTROL_AMD64, GetThreadContext, ReadProcessMemory};
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
     let mut handles: HashMap<u32, HANDLE> = HashMap::new();
     // SAFETY: a plain value, filled by the kernel.
     let mut context: Box<Context> = Box::new(unsafe { std::mem::zeroed() });
-    let mut taken: Vec<(u32, u64)> = Vec::with_capacity(AT_A_TICK);
+    let mut taken: Vec<(u32, u64, [u64; 3])> = Vec::with_capacity(AT_A_TICK);
     let mut next = 0usize;
+    let (ntdll, ntdll_end) = image_of(Some("ntdll.dll"));
+    let (own, own_end) = image_of(None);
+    let mut stack = [0u64; 96];
     loop {
         std::thread::sleep(std::time::Duration::from_micros(1000));
         let targets: Vec<u32> = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -537,27 +563,43 @@ fn sampler() {
                 continue;
             }
             context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-            // SAFETY: the thread is stopped for one kernel call and let go.
+            let mut read = 0usize;
+            // SAFETY: the thread is stopped for two kernel calls (the second,
+            // in the system's library only, copies its stack through the
+            // kernel, which fails rather than faults) and let go.
             let rip = unsafe {
                 if SuspendThread(thread) == u32::MAX {
                     continue;
                 }
                 let got = GetThreadContext(thread, &mut context.0) != 0;
+                if got && (ntdll..ntdll_end).contains(&context.0.Rip) {
+                    let rsp = context.0.Rsp;
+                    if ReadProcessMemory(GetCurrentProcess(), rsp as *const _, stack.as_mut_ptr().cast(), size_of_val(&stack), &mut read) == 0 {
+                        read = 0;
+                    }
+                }
                 ResumeThread(thread);
                 if !got {
                     continue;
                 }
                 context.0.Rip
             };
-            taken.push((id, rip));
+            let mut under = [0u64; 3];
+            for (slot, a) in under.iter_mut().zip(stack[..read / 8].iter().copied().filter(|a| (own..own_end).contains(a))) {
+                *slot = a;
+            }
+            taken.push((id, rip, under));
         }
         if taken.is_empty() {
             continue;
         }
         let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
         let s = samples.get_or_insert_with(Samples::default);
-        for &(id, rip) in &taken {
+        for &(id, rip, under) in &taken {
             s.line.entry(id).or_default().push(rip);
+            if under[0] != 0 {
+                s.line_under.entry(id).or_default().push(under);
+            }
         }
     }
 }
@@ -576,8 +618,16 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
     };
     let name = |id: u32| names.get(&id).map_or("", |n| n.1.as_str()).to_owned();
     let line = std::mem::take(&mut s.line);
+    let line_under = std::mem::take(&mut s.line_under);
     // Only lines of play are kept (a world drawn: menus and loading left out).
     if playing {
+        for (&id, all) in &line_under {
+            for under in all {
+                for &a in under.iter().filter(|a| **a != 0) {
+                    *s.under.entry((id, a)).or_default() += 1;
+                }
+            }
+        }
         for (&id, rips) in &line {
             for &rip in rips {
                 *s.all.entry((id, rip)).or_default() += 1;
@@ -618,6 +668,9 @@ fn sample_report(targets: &[u32], names: &HashMap<u32, (u64, String)>, playing: 
     }
     for (&(id, rip), &n) in &s.all {
         let _ = writeln!(text, "{id} {rip:x} {n}");
+    }
+    for (&(id, a), &n) in &s.under {
+        let _ = writeln!(text, "under {id} {a:x} {n}");
     }
     match std::fs::write(&path, text) {
         Ok(()) => tracing::info!("  sampling: places written to {}", path.display()),

@@ -76,6 +76,7 @@ pub(crate) enum Place {
 
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Kind {
     /// Waiting for flights to land, or for the card.
     Landings,
@@ -219,13 +220,34 @@ pub(crate) fn account_line(frames: f64) {
         })
         .collect();
     by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let kinds = |i: usize| -> [f64; 3] { std::array::from_fn(|k| KIND_NS[i][k].swap(0, Relaxed) as f64 / 1e6 / frames) };
+    let mut inside: Vec<[f64; 3]> = (0..=PLACES).map(kinds).collect();
     let text: Vec<String> = by
         .iter()
         .filter(|b| b.1 >= 0.05)
         .take(14)
-        .map(|(p, ms, n)| format!("{} {ms:.2} ms ({n:.0}x)", label(*p)))
+        .map(|(p, ms, n)| {
+            let [landings, lock, host] = inside[*p as usize];
+            inside[*p as usize] = [0.0; 3];
+            let mut of = Vec::new();
+            if host >= 0.05 {
+                of.push(format!("host calls {host:.2}"));
+            }
+            if landings >= 0.05 {
+                of.push(format!("waiting for the card {landings:.2}"));
+            }
+            if lock >= 0.05 {
+                of.push(format!("waiting for the lock {lock:.2}"));
+            }
+            let of = if of.is_empty() { String::new() } else { format!(" [{}]", of.join(", ")) };
+            format!("{} {ms:.2} ms ({n:.0}x){of}", label(*p))
+        })
         .collect();
     tracing::info!("  submit path per frame (wall, all threads): {}", text.join(", "));
+    let [landings, lock, host] = inside[PLACES];
+    tracing::info!(
+        "  outside the submit path's places per frame (wall, all threads): host calls {host:.2} ms, waiting for the card {landings:.2} ms, for the lock {lock:.2} ms"
+    );
 }
 
 fn of(place: Place) -> Zone {
@@ -337,17 +359,45 @@ pub(crate) fn to(place: Place) {
     STAGE.with(|s| *s.borrow_mut() = Some(next));
 }
 
-/// A wait or host call, a zone until it goes.
-pub(crate) fn within(kind: Kind) -> Zone {
-    use larp_tracy::location as at;
-    if !larp_tracy::connected() {
-        return Zone::off();
+/// A wait or host call until the guard goes: a zone, and with
+/// `LARP_THREAD_CPU=1` its wall time counted under the place this thread
+/// is in ([`account_line`]).
+#[must_use]
+pub(crate) struct Within {
+    _zone: Zone,
+    timed: Option<(Kind, Instant)>,
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        if let Some((kind, at)) = self.timed.take() {
+            let ns = at.elapsed().as_nanos() as u64;
+            let place = TIMED.with(|t| t.borrow().last().map_or(PLACES, |p| p.0 as usize));
+            KIND_NS[place][kind as usize].fetch_add(ns, Relaxed);
+        }
     }
-    Zone::at(match kind {
-        Kind::Landings => at!("wait: landings or the card"),
-        Kind::Lock => at!("wait: the submission lock"),
-        Kind::Host => at!("host call"),
-    })
+}
+
+/// `LARP_THREAD_CPU=1`: wall time of the waits and host calls (by
+/// [`Kind`]) inside each place, and outside every place (the last row),
+/// since the last report line, in nanoseconds.
+static KIND_NS: [[AtomicU64; 3]; PLACES + 1] = [const { [const { AtomicU64::new(0) }; 3] }; PLACES + 1];
+
+/// A wait or host call, a zone until it goes.
+pub(crate) fn within(kind: Kind) -> Within {
+    use larp_tracy::location as at;
+    let timed = crate::threadcpu::on().then(|| (kind, Instant::now()));
+    if !larp_tracy::connected() {
+        return Within { _zone: Zone::off(), timed };
+    }
+    Within {
+        _zone: Zone::at(match kind {
+            Kind::Landings => at!("wait: landings or the card"),
+            Kind::Lock => at!("wait: the submission lock"),
+            Kind::Host => at!("host call"),
+        }),
+        timed,
+    }
 }
 
 /// `f`, a host call of the layer's own ([`Kind::Host`]).

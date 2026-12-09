@@ -685,8 +685,9 @@ static COPY_RUNS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic
 
 /// Since the last report line, of the copy queue's sends (nanoseconds):
 /// taking a list (leases given back, the allocator and the list opened),
-/// recording the copies, closing the list, executing it.
-static COPY_HOST_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// recording the copies, closing the list, executing it; and the runs
+/// worked out ([`copy_runs`]), and of the recording the driver's calls.
+static COPY_HOST_NS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 fn copy_host_ns(k: usize, since: std::time::Instant) -> std::time::Instant {
     let now = std::time::Instant::now();
@@ -1214,8 +1215,9 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; sends {:.1} of {:.0} copies \
-         in {:.1} runs (a barrier between two); of the sends, ms taking a list {:.2}, recording {:.2}, closing {:.2}, \
-         executing {:.2}; allocators reset in place by the thread giving them back {:.1} ({:.2} ms)",
+         in {:.1} runs (a barrier between two); of the sends, ms taking a list {:.2}, recording {:.2} (the driver's calls \
+         {:.2}), closing {:.2}, executing {:.2}, working out the runs {:.2}; allocators reset in place by the thread giving \
+         them back {:.1} ({:.2} ms)",
         h.0,
         h.1,
         o.0,
@@ -1233,8 +1235,10 @@ pub(crate) fn copy_line(frames: f64) {
         n(runs[2]),
         host_ms[0],
         host_ms[1],
+        host_ms[5],
         host_ms[2],
         host_ms[3],
+        host_ms[4],
         n(resets[0]),
         resets[1] as f64 / 1e6 / frames,
     );
@@ -8774,7 +8778,9 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
+        let preparing = std::time::Instant::now();
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        copy_host_ns(4, preparing);
         let count = runs.len();
         if count == 0 {
             return;
@@ -8818,7 +8824,9 @@ impl Host {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
+                let calling = std::time::Instant::now();
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                copy_host_ns(5, calling);
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
             });

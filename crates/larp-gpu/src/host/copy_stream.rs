@@ -54,10 +54,7 @@ impl Runs {
             Self::Indexed(r) if r.len() == 1 => {
                 let mut run = r[0].clone();
                 if batch && run.len() > 2 {
-                    run.sort_unstable_by_key(|&i| {
-                        let c = info(i);
-                        (c.0, c.1, c.2)
-                    });
+                    sort_by_place(&mut run, &info);
                 }
                 Some(run)
             }
@@ -86,12 +83,26 @@ fn emit(
     copy: impl FnMut(usize, u64),
 ) {
     if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
-            let c = info(i);
-            (c.0, c.1, c.2)
-        });
+        sort_by_place(run, &info);
     }
     send(run.iter().copied(), info, batch, copy);
+}
+
+/// Sorts a run's copies by destination, source and destination offset,
+/// their keys read once each into one array (not at every comparison: a
+/// key is read through the copy's buffers, thousands of copies a send).
+fn sort_by_place(run: &mut [usize], info: &impl Fn(usize) -> Info) {
+    let mut keyed: Vec<(usize, usize, u64, usize)> = run
+        .iter()
+        .map(|&i| {
+            let c = info(i);
+            (c.0, c.1, c.2, i)
+        })
+        .collect();
+    keyed.sort_unstable();
+    for (slot, k) in run.iter_mut().zip(&keyed) {
+        *slot = k.3;
+    }
 }
 
 // Fold adjacent source and destination spans only within the same barrier

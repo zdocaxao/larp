@@ -3385,11 +3385,18 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            {
+                let _z = larp_tracy::zone_fine!("pso: driver SetPipelineState");
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            {
+                let _z = larp_tracy::zone_fine!("pso: list's pipeline names");
+                list.used_pipeline(&p.name);
+            }
             // The title may release the pipeline before it submits the list.
+            let _z = larp_tracy::zone_fine!("pso: list keeps pipeline and root");
             list.keep(&p.pso);
             list.keep(&p.root);
         }

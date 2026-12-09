@@ -262,6 +262,12 @@ pub(crate) fn line_ended() {
     for f in all {
         f();
     }
+    // The priorities asked for, with or without the report of threads.
+    if audio_priority_mode().is_some() || submit_priority_mode().is_some() {
+        let roles = ROLE_OF.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+        audio_priority_line(&roles);
+        submit_priority_line(&roles);
+    }
 }
 
 /// At a report line over `frames` frames of `draws` draws each: what each
@@ -349,7 +355,6 @@ pub(crate) fn report(frames: f64, draws: f64) {
         }
     }
     tracing::info!("  threads that bind draws: {binders}, {:.0}% together", pct(bound));
-    audio_priority_line(&roles);
     if sample_on() {
         let busy: Vec<u32> = ran.iter().filter(|r| r.2 != "larp-sampler" && pct(r.1) >= 5.0).take(40).map(|r| r.0).collect();
         sample_report(&busy, now, draws >= 1500.0);
@@ -404,31 +409,83 @@ fn audio_priority_mode() -> Option<(bool, i32)> {
 /// The priority given to the audio threads now (`LARP_AUDIO_PRIORITY`).
 static AUDIO_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// At a report line: says what the audio threads had for the line above and
-/// gives them what they have next.
-fn audio_priority_line(roles: &HashMap<u32, u8>) {
+/// Gives `priority` to the threads seen in a role of `mask`; how many took it.
+fn set_priority(roles: &HashMap<u32, u8>, mask: u8, priority: i32) -> usize {
     use windows_sys::Win32::System::Threading::SetThreadPriority;
-    let Some((ab, priority)) = audio_priority_mode() else {
-        return;
-    };
-    let had = AUDIO_PRIORITY.load(Relaxed);
-    let next = if ab && had != 0 { 0 } else { priority };
     let mut set = 0;
     for (&id, &bits) in roles {
-        if bits & Role::Audio as u8 == 0 {
+        if bits & mask == 0 {
             continue;
         }
         // SAFETY: a thread of ours opened to set its priority, then closed.
         unsafe {
             let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
             if !thread.is_null() {
-                set += usize::from(SetThreadPriority(thread, next) != 0);
+                set += usize::from(SetThreadPriority(thread, priority) != 0);
                 CloseHandle(thread);
             }
         }
     }
+    set
+}
+
+/// At a report line: says what the audio threads had for the line above and
+/// gives them what they have next (every line: a thread seen since takes it).
+fn audio_priority_line(roles: &HashMap<u32, u8>) {
+    let Some((ab, priority)) = audio_priority_mode() else {
+        return;
+    };
+    let had = AUDIO_PRIORITY.load(Relaxed);
+    let next = if ab && had != 0 { 0 } else { priority };
+    let set = set_priority(roles, Role::Audio as u8, next);
     AUDIO_PRIORITY.store(next, Relaxed);
-    tracing::info!("threads: audio threads had priority {had} for the line above (LARP_AUDIO_PRIORITY); {next} from now, {set} set");
+    if ab || had != next {
+        tracing::info!("threads: audio threads had priority {had} for the line above (LARP_AUDIO_PRIORITY); {next} from now, {set} set");
+    }
+}
+
+/// `LARP_SUBMIT_PRIORITY`: the priority of the title's threads that submit
+/// to its queues and present (a number, -2 to 2), or `ab<n>`: `n` and 0 by
+/// turns, one report line each. The submitting thread runs a third of the
+/// time and waits the rest; under load (most processors busy) a wait's end
+/// waits for a processor, and the card for the submission.
+fn submit_priority_mode() -> Option<(bool, i32)> {
+    static MODE: OnceLock<Option<(bool, i32)>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let text = std::env::var("LARP_SUBMIT_PRIORITY").ok()?;
+        let text = text.trim();
+        let (ab, n) = match text.strip_prefix("ab") {
+            Some(n) => (true, n),
+            None => (false, text),
+        };
+        let n = n.parse::<i32>().ok()?.clamp(-2, 2);
+        tracing::info!(priority = n, ab, "threads: the title's submitting threads' priority (LARP_SUBMIT_PRIORITY)");
+        Some((ab, n))
+    })
+}
+
+static SUBMIT_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Notes this thread submits or presents (`r`), for `LARP_SUBMIT_PRIORITY`
+/// as for the report.
+#[inline]
+pub(crate) fn submit_thread(r: Role) {
+    if on() || submit_priority_mode().is_some() {
+        role_always(r);
+    }
+}
+
+fn submit_priority_line(roles: &HashMap<u32, u8>) {
+    let Some((ab, priority)) = submit_priority_mode() else {
+        return;
+    };
+    let had = SUBMIT_PRIORITY.load(Relaxed);
+    let next = if ab && had != 0 { 0 } else { priority };
+    let set = set_priority(roles, Role::Submit as u8 | Role::Present as u8, next);
+    SUBMIT_PRIORITY.store(next, Relaxed);
+    if ab || had != next {
+        tracing::info!("threads: submitting threads had priority {had} for the line above (LARP_SUBMIT_PRIORITY); {next} from now, {set} set");
+    }
 }
 
 // Sampling (`LARP_THREAD_SAMPLE=1`, with `LARP_THREAD_CPU=1`).

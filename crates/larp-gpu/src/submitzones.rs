@@ -296,6 +296,9 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    if matches!(place, Place::Present) {
+        crate::threadcpu::submit_thread(crate::threadcpu::Role::Present);
+    }
     let timed = crate::threadcpu::on();
     if timed {
         timed_enter(place);
@@ -310,6 +313,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    crate::threadcpu::submit_thread(crate::threadcpu::Role::Submit);
     let timed = crate::threadcpu::on();
     if timed {
         timed_enter(Place::Lock);

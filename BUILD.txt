@@ -1,0 +1,3 @@
+source 4e9dd8a4acd28355fb0d6c9edc4c8c006e1fc727
+branch fast-tables
+flags -C target-cpu=znver3 lto=fat codegen-units=1

@@ -634,15 +634,49 @@ mod copy_stream;
 /// A copy is a call into the driver (thousands a frame from the fed heap,
 /// most of the submit path's time in the city): the submission waits for
 /// the slowest piece instead of the whole. 1 or unset: one list, as before.
+/// `ab<n>` (`ab3`): `n` pieces and one by turns, one report line each
+/// ([`copy_parallel_line_ended`]), to measure it in one run.
 fn copy_parallel() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        let n = std::env::var("LARP_COPY_PARALLEL").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 4);
-        if n > 1 {
-            tracing::info!(pieces = n, "copy queue: a submission's copies recorded in pieces at once (LARP_COPY_PARALLEL)");
+    match copy_parallel_mode() {
+        (_, false) => copy_parallel_mode().0,
+        (n, true) => {
+            if COPY_PARALLEL_NOW.load(Ordering::Relaxed) {
+                n
+            } else {
+                1
+            }
         }
-        n
+    }
+}
+
+/// The pieces asked for, and whether by turns.
+fn copy_parallel_mode() -> (usize, bool) {
+    static N: OnceLock<(usize, bool)> = OnceLock::new();
+    *N.get_or_init(|| {
+        let text = std::env::var("LARP_COPY_PARALLEL").unwrap_or_default();
+        let text = text.trim();
+        let (ab, n) = match text.strip_prefix("ab") {
+            Some(n) => (true, n),
+            None => (false, text),
+        };
+        let n = n.parse::<usize>().unwrap_or(1).clamp(1, 4);
+        if n > 1 {
+            tracing::info!(pieces = n, ab, "copy queue: a submission's copies recorded in pieces at once (LARP_COPY_PARALLEL)");
+        }
+        (n, ab && n > 1)
     })
+}
+
+/// With `LARP_COPY_PARALLEL=ab<n>`: whether in pieces now.
+static COPY_PARALLEL_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// At a report line, with `LARP_COPY_PARALLEL=ab<n>`: says how the line
+/// above was recorded and turns it the other way.
+pub(crate) fn copy_parallel_line_ended() {
+    if let (n, true) = copy_parallel_mode() {
+        let was = COPY_PARALLEL_NOW.fetch_xor(true, Ordering::Relaxed);
+        tracing::info!("copy queue: copies recorded in {} pieces for the line above (LARP_COPY_PARALLEL)", if was { n } else { 1 });
+    }
 }
 
 /// The fewest copies recorded in pieces, and the fewest of a piece.
@@ -666,7 +700,7 @@ struct CopyJob {
 fn copy_recorders() -> &'static [std::sync::mpsc::Sender<CopyJob>] {
     static WORKERS: OnceLock<Vec<std::sync::mpsc::Sender<CopyJob>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
-        (1..copy_parallel())
+        (1..copy_parallel_mode().0)
             .filter_map(|k| {
                 let (send, jobs) = std::sync::mpsc::channel::<CopyJob>();
                 std::thread::Builder::new()
@@ -15464,6 +15498,7 @@ impl Meter {
                 busy = busy_text(busy),
             );
             crate::draw::table_cache_line_ended();
+            copy_parallel_line_ended();
             crate::threadcpu::line_ended();
             crate::threadcpu::report(line_frames, draws);
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {

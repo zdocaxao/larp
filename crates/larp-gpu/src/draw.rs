@@ -1961,6 +1961,9 @@ struct Picks<T = crate::shadow::Shadow> {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The keys of `by_watch` in order, so that a pass meets them with the
+    /// copies' changes in one walk of both ([`watches_meeting`]).
+    watch_order: std::collections::BTreeSet<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2124,6 +2127,7 @@ impl<T> Picks<T> {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.watch_order.remove(&was.watch);
             }
         }
         Some(was)
@@ -2159,7 +2163,11 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let at = self.by_watch.entry(picked.watch).or_default();
+        if at.is_empty() {
+            self.watch_order.insert(picked.watch);
+        }
+        at.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -2256,6 +2264,98 @@ mod joined_in_place_tests {
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
+/// The ranges of `watches` (in order by their beginnings) that meet one of
+/// `joined` (apart and in order): one walk of both, where [`meets`] for
+/// each would search `joined` again for every watch.
+fn watches_meeting<'a>(
+    joined: &'a [(u64, u64)],
+    watches: impl IntoIterator<Item = &'a (u64, u64)> + 'a,
+) -> impl Iterator<Item = (u64, u64)> + 'a {
+    let mut k = 0usize;
+    watches.into_iter().map_while(move |&(start, end)| {
+        // The first of `joined` that ends past `start`: the watches begin
+        // no earlier as the walk goes on, so it only moves forward.
+        while k < joined.len() && joined[k].1 <= start {
+            k += 1;
+        }
+        // Past the last change: no later watch meets one.
+        (k < joined.len()).then_some(((start, end), joined[k].0 < end))
+    })
+    .filter_map(|(watch, met)| met.then_some(watch))
+}
+
+/// `LARP_HEAP_MERGE=1|ab`: the heap pass meets its watched ranges with the
+/// copies' changes in one walk ([`watches_meeting`]); `ab` by turns, one
+/// report line each, with every 32nd pass checked against the search.
+fn heap_merge_now() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("LARP_HEAP_MERGE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("ab") => {
+            crate::threadcpu::on_line_ended(heap_merge_line);
+            2
+        }
+        _ => 0,
+    }) {
+        1 => true,
+        2 => HEAP_MERGE_ON.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+static HEAP_MERGE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Since the last line: passes checked against the search, and of them
+/// those that differed.
+static HEAP_MERGE_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn heap_merge_line() {
+    let was = HEAP_MERGE_ON.fetch_xor(true, Ordering::Relaxed);
+    let passes = HEAP_BUFFER_PASSES_LINE.swap(0, Ordering::Relaxed);
+    let us = HEAP_BUFFER_MICROS_LINE.swap(0, Ordering::Relaxed);
+    let [checked, differed] = HEAP_MERGE_CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "heap pass: watched ranges met {} for the line above (LARP_HEAP_MERGE), {passes} passes, {:.2} ms each; {checked} checked against the search, {differed} differed",
+        if was { "in one walk" } else { "by a search each" },
+        us as f64 / 1e3 / passes.max(1) as f64,
+    );
+}
+
+/// Since the last report line (with `LARP_HEAP_MERGE=ab`): the heap
+/// pass's passes and microseconds.
+static HEAP_BUFFER_PASSES_LINE: AtomicU64 = AtomicU64::new(0);
+static HEAP_BUFFER_MICROS_LINE: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn watches_meeting_finds_what_meets_finds() {
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..200 {
+        let changes: Vec<(u64, u64)> = (0..next() % 40)
+            .map(|_| {
+                let a = next() % 10_000;
+                (a, a + 1 + next() % 300)
+            })
+            .collect();
+        let joined = joined(changes);
+        let mut watches: Vec<(u64, u64)> = (0..next() % 80)
+            .map(|_| {
+                let a = next() % 10_000;
+                (a, a + 1 + next() % 500)
+            })
+            .collect();
+        watches.sort_unstable();
+        watches.dedup();
+        let walked: Vec<(u64, u64)> = watches_meeting(&joined, &watches).collect();
+        let searched: Vec<(u64, u64)> = watches.iter().copied().filter(|&w| meets(&joined, w)).collect();
+        assert_eq!(walked, searched);
+    }
+}
+
 fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // The first that ends past `start`: they are apart, so in order by
     // their ends too.
@@ -4320,9 +4420,36 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                    if heap_merge_now() {
+                        let from = slots.len();
+                        for watch in watches_meeting(&changes, &picks.watch_order) {
+                            if let Some(at) = picks.by_watch.get(&watch) {
+                                slots.extend(at.iter().copied());
+                            }
+                        }
+                        // Every 32nd pass: the same slots as a search for each.
+                        if picks.passes % 32 == 0 {
+                            let mut walked = slots[from..].to_vec();
+                            let mut searched: Vec<u32> = picks
+                                .by_watch
+                                .iter()
+                                .filter(|(watch, _)| meets(&changes, **watch))
+                                .flat_map(|(_, at)| at.iter().copied())
+                                .collect();
+                            walked.sort_unstable();
+                            searched.sort_unstable();
+                            HEAP_MERGE_CHECKED[0].fetch_add(1, Ordering::Relaxed);
+                            if walked != searched {
+                                HEAP_MERGE_CHECKED[1].fetch_add(1, Ordering::Relaxed);
+                                slots.truncate(from);
+                                slots.extend(searched);
+                            }
+                        }
+                    } else {
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                slots.extend(at.iter().copied());
+                            }
                         }
                     }
                 }
@@ -4484,6 +4611,8 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_PASSES_LINE.fetch_add(1, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS_LINE.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);

@@ -127,22 +127,79 @@ fn background(hold: bool, threads: &HashMap<u32, (u64, String)>) {
     }
     // Held: the process's last processor alone.
     let mask = if hold { 1usize << (usize::BITS - 1 - allowed.leading_zeros()) } else { allowed };
+    let idle = hold && background_idle_next();
     let mut set = 0;
     for (&id, (_, name)) in threads {
         if !name.starts_with(BACKGROUND) {
             continue;
         }
-        // SAFETY: a thread of ours opened to set its affinity, then closed.
+        // SAFETY: a thread of ours opened to set its affinity and priority,
+        // then closed.
         unsafe {
             let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, id);
             if !thread.is_null() {
                 set += usize::from(SetThreadAffinityMask(thread, mask) != 0);
+                if background_idle_mode() != 0 {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(thread, if idle { -15 } else { 0 });
+                }
                 CloseHandle(thread);
             }
         }
     }
     HELD.store(hold, Relaxed);
-    tracing::info!("threads: D3D background threads {} from now ({set} threads' processors set)", if hold { "held to one processor" } else { "free" });
+    tracing::info!(
+        "threads: D3D background threads {}{} from now ({set} threads' processors set)",
+        if hold { "held to one processor" } else { "free" },
+        if idle { " at idle priority" } else { "" }
+    );
+}
+
+/// `LARP_D3D_BACKGROUND_IDLE=1|ab`: the held background threads also run
+/// at idle priority (the title's threads take their processor first);
+/// `ab`, that and their usual priority by turns, two report lines each.
+fn background_idle_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_D3D_BACKGROUND_IDLE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("ab") => 2,
+        _ => 0,
+    })
+}
+
+/// Lines the idle priority has been decided for, and whether it is on now.
+static IDLE_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static IDLE_NOW: AtomicBool = AtomicBool::new(false);
+
+/// Says what the line above had, and decides the next line.
+fn background_idle_next() -> bool {
+    let next = match background_idle_mode() {
+        1 => true,
+        2 => (IDLE_LINES.fetch_add(1, Relaxed) / 2) % 2 == 0,
+        _ => false,
+    };
+    if background_idle_mode() == 2 {
+        let was = IDLE_NOW.swap(next, Relaxed);
+        tracing::info!(
+            "threads: D3D background threads at {} priority for the line above (LARP_D3D_BACKGROUND_IDLE)",
+            if was { "idle" } else { "their usual" }
+        );
+    }
+    next
+}
+
+/// Without the thread report (`LARP_THREAD_CPU`): `LARP_D3D_BACKGROUND`
+/// at each report line all the same, with the threads' names kept here.
+fn background_line_without_report() {
+    static NAMES: Mutex<Option<HashMap<u32, (u64, String)>>> = Mutex::new(None);
+    let mode = background_mode();
+    if mode == 0 || on() {
+        return;
+    }
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let now = threads(names.as_ref().unwrap_or(&HashMap::new()));
+    let hold = mode == 1 || !HELD.load(Relaxed);
+    background(hold, &now);
+    *names = Some(now);
 }
 
 /// Whether `LARP_THREAD_CPU=1`.
@@ -263,6 +320,7 @@ pub(crate) fn line_ended() {
         f();
     }
     // The priorities asked for, with or without the report of threads.
+    background_line_without_report();
     if audio_priority_mode().is_some() || submit_priority_mode().is_some() || record_priority_mode().is_some() {
         let roles = ROLE_OF.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
         audio_priority_line(&roles);

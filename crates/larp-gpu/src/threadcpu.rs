@@ -250,15 +250,16 @@ fn kind(name: &str) -> String {
 
 /// What else is done at each report line, right after the frame-rate line
 /// (`larp-hle`: a title setting measured by turns, `LARP_SETTING_AB`).
-static ON_LINE: OnceLock<fn()> = OnceLock::new();
+static ON_LINE: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
-/// Sets what is done at each report line, after the frame-rate line.
+/// Adds what is done at each report line, after the frame-rate line.
 pub fn on_line_ended(f: fn()) {
-    let _ = ON_LINE.set(f);
+    ON_LINE.lock().unwrap_or_else(|e| e.into_inner()).push(f);
 }
 
 pub(crate) fn line_ended() {
-    if let Some(f) = ON_LINE.get() {
+    let all = ON_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in all {
         f();
     }
 }

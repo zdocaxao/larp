@@ -140,9 +140,11 @@ pub struct Connection {
     process: u32,
     chunk: usize,
     state: Mutex<State>,
-    /// `LARP_APU_ASYNC=1`: the thread of ours that runs the connection's
-    /// commands in their order ([`worker`]), and the way to it.
-    worker: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
+    /// `LARP_APU_ASYNC=1`: commands are queued in [`State::jobs`] and run
+    /// in their order by a thread of ours ([`worker`]), woken by this, or by
+    /// the title's thread when it asks for a result not begun ([`help`]).
+    asynchronous: bool,
+    ready: std::sync::Condvar,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -188,10 +190,68 @@ thread_local! {
     static ASYNC_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The connection's commands, one after another in their order: each
-/// stream's decoder is taken out of the state while its packet is decoded,
-/// so the title's calls do not wait for the decoding.
-fn worker(connection: &Connection, jobs: std::sync::mpsc::Receiver<Job>) {
+/// Counts since the last report line: commands run by the layer's thread,
+/// by the title's thread asking for a result not begun ([`help`]), and
+/// results asked for and not ready.
+static RAN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// At a report line: who ran the decoder's commands (`LARP_APU_ASYNC=1`).
+fn stats_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [worker, title, pending] = RAN.each_ref().map(|c| c.swap(0, Relaxed));
+    if worker + title + pending > 0 {
+        tracing::info!(
+            "audio decoder since the last line: {worker} commands run by the layer's thread, {title} by the title's thread \
+             asking for a result not begun, {pending} results asked for not ready"
+        );
+    }
+}
+
+/// Runs the oldest command not begun, if no other is running: its stream's
+/// decoder is taken out of the state and the lock let go while it decodes,
+/// and its result goes after the earlier ones. Gives the lock back held.
+fn run_next<'a>(connection: &'a Connection, mut state: std::sync::MutexGuard<'a, State>) -> std::sync::MutexGuard<'a, State> {
+    if state.running {
+        return state;
+    }
+    let Some(job) = state.jobs.pop_front() else {
+        return state;
+    };
+    state.running = true;
+    let stream = job.id.stream as usize;
+    let mut pcm = std::mem::take(&mut state.pcm_scratch);
+    let mut slot = state.streams.get_mut(stream).and_then(Option::take);
+    drop(state);
+    let result = run(connection, &mut slot, &mut pcm, &job);
+    let mut state = lock(connection);
+    if let Some(place) = state.streams.get_mut(stream) {
+        *place = slot;
+    }
+    state.pcm_scratch = pcm;
+    state.results.push_back(result);
+    state.running = false;
+    connection.ready.notify_all();
+    if job.id.options & SIGNAL != 0 && !connection.event.is_null() {
+        // SAFETY: our event.
+        unsafe { SetEvent(connection.event) };
+    }
+    state
+}
+
+/// The title asks for results and none is ready: the oldest command not
+/// begun runs on its thread now, rather than its waiting for ours to wake
+/// (under load, longer than the decoding).
+fn help<'a>(connection: &'a Connection, state: std::sync::MutexGuard<'a, State>) -> std::sync::MutexGuard<'a, State> {
+    if !connection.asynchronous || !state.results.is_empty() || state.running || state.jobs.is_empty() {
+        return state;
+    }
+    RAN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    run_next(connection, state)
+}
+
+/// The connection's thread: the commands, one after another in their order,
+/// as they are queued, until the connection goes.
+fn worker(connection: &Connection) {
     #[cfg(windows)]
     // SAFETY: this thread's own priority (above normal, as the title's
     // audio thread it works for).
@@ -199,26 +259,16 @@ fn worker(connection: &Connection, jobs: std::sync::mpsc::Receiver<Job>) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
         SetThreadPriority(GetCurrentThread(), 1);
     }
-    while let Ok(job) = jobs.recv() {
-        let stream = job.id.stream as usize;
-        let (mut slot, mut pcm) = {
-            let mut state = lock(connection);
-            let pcm = std::mem::take(&mut state.pcm_scratch);
-            (state.streams.get_mut(stream).and_then(Option::take), pcm)
-        };
-        let result = run(connection, &mut slot, &mut pcm, &job);
-        {
-            let mut state = lock(connection);
-            if let Some(place) = state.streams.get_mut(stream) {
-                *place = slot;
+    let mut state = lock(connection);
+    loop {
+        while state.jobs.is_empty() || state.running {
+            if state.closing && state.jobs.is_empty() {
+                return;
             }
-            state.pcm_scratch = pcm;
-            state.results.push_back(result);
+            state = connection.ready.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        if job.id.options & SIGNAL != 0 && !connection.event.is_null() {
-            // SAFETY: our event.
-            unsafe { SetEvent(connection.event) };
-        }
+        RAN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state = run_next(connection, state);
     }
 }
 
@@ -285,6 +335,12 @@ fn run(connection: &Connection, slot: &mut Option<Stream>, pcm: &mut Vec<f32>, j
 }
 
 struct State {
+    /// `LARP_APU_ASYNC=1`: commands queued and not begun, in order; whether
+    /// one is running (its stream's decoder out of `streams`); whether the
+    /// connection is going (its thread ends once the queue is empty).
+    jobs: VecDeque<Job>,
+    running: bool,
+    closing: bool,
     streams: Vec<Option<Stream>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
@@ -361,6 +417,9 @@ pub extern "system" fn XApuConnect(
         process: input.process,
         chunk: input.frames_per_output as usize,
         state: Mutex::new(State {
+            jobs: VecDeque::new(),
+            running: false,
+            closing: false,
             streams: (0..streams).map(|_| None).collect(),
             queued: vec![0; streams],
             results: VecDeque::new(),
@@ -368,30 +427,34 @@ pub extern "system" fn XApuConnect(
             dequeued: 0,
             pcm_scratch: Vec::new(),
         }),
-        worker: Mutex::new(None),
+        asynchronous: false,
+        ready: std::sync::Condvar::new(),
         thread: Mutex::new(None),
     });
-    let connection = Box::into_raw(connection);
     #[cfg(test)]
     let asynchronous = async_on() || ASYNC_HERE.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let asynchronous = async_on();
+    let mut connection = connection;
+    connection.asynchronous = asynchronous;
+    let connection = Box::into_raw(connection);
     if asynchronous {
-        let (send, jobs) = std::sync::mpsc::channel();
+        static LINE: std::sync::Once = std::sync::Once::new();
+        LINE.call_once(|| larp_gpu::threadcpu::on_line_ended(stats_line));
         let at = connection as usize;
         let spawned = std::thread::Builder::new().name("larp-apu".into()).spawn(move || {
             // SAFETY: the connection lives until `XApuDisconnect`, which
             // ends this thread before freeing it.
-            worker(unsafe { &*(at as *const Connection) }, jobs)
+            worker(unsafe { &*(at as *const Connection) })
         });
         // SAFETY: just made, not yet the title's.
-        let c = unsafe { &*connection };
+        let c = unsafe { &mut *connection };
         match spawned {
-            Ok(thread) => {
-                *c.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(send);
-                *c.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+            Ok(thread) => *c.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread),
+            Err(e) => {
+                tracing::warn!("audio decoder: no thread for its commands ({e}); they run when queued");
+                c.asynchronous = false;
             }
-            Err(e) => tracing::warn!("audio decoder: no thread for its commands ({e}); they run when queued"),
         }
     }
     // SAFETY: checked non-null.
@@ -413,7 +476,8 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
         // SAFETY: made by `XApuConnect`; its thread, if any, ends here
         // (its way in closed, the commands it has run) before it is freed.
         let c = unsafe { &*handle };
-        drop(c.worker.lock().unwrap_or_else(|e| e.into_inner()).take());
+        lock(c).closing = true;
+        c.ready.notify_all();
         if let Some(thread) = c.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = thread.join();
         }
@@ -466,17 +530,13 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    // Run on the connection's thread, in order, when there is one.
-    let job = {
-        let worker = connection.worker.lock().unwrap_or_else(|e| e.into_inner());
-        match worker.as_ref() {
-            Some(send) => match send.send(job) {
-                Ok(()) => return S_OK,
-                Err(std::sync::mpsc::SendError(job)) => job,
-            },
-            None => job,
-        }
-    };
+    // Queued for the connection's thread, in order, when there is one.
+    if connection.asynchronous {
+        state.jobs.push_back(job);
+        drop(state);
+        connection.ready.notify_all();
+        return S_OK;
+    }
     let state_ref = &mut *state;
     let result = run(connection, &mut state_ref.streams[stream], &mut state_ref.pcm_scratch, &job);
     state.results.push_back(result);
@@ -870,8 +930,10 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    let mut state = help(connection, lock(connection));
     let Some(result) = state.results.pop_front() else {
+        RAN[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return PENDING_RESULTS;
     };
     let stream = result.id.stream as usize;
@@ -887,7 +949,8 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let connection = unsafe { &*handle };
+    let state = help(connection, lock(connection));
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };

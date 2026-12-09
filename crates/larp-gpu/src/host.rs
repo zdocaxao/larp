@@ -679,6 +679,10 @@ pub(crate) fn copy_parallel_line_ended() {
     }
 }
 
+/// Since the last report line: calls of [`Host::copy_send_refs`] with
+/// copies, their copies, and their runs (a barrier between two).
+static COPY_RUNS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// The fewest copies recorded in pieces, and the fewest of a piece.
 const COPY_PARALLEL_LEAST: usize = 96;
 const COPY_PARALLEL_PIECE: usize = 48;
@@ -1155,6 +1159,7 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
+    let runs = COPY_RUNS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1171,7 +1176,8 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; sends {:.1} of {:.0} copies \
+         in {:.1} runs (a barrier between two)",
         h.0,
         h.1,
         o.0,
@@ -1184,6 +1190,9 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(runs[0]),
+        n(runs[1]),
+        n(runs[2]),
     );
 }
 
@@ -8719,6 +8728,9 @@ impl Host {
         if count == 0 {
             return;
         }
+        COPY_RUNS[0].fetch_add(1, Ordering::Relaxed);
+        COPY_RUNS[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
+        COPY_RUNS[2].fetch_add(count as u64, Ordering::Relaxed);
         // One run of many copies: recorded in pieces on several lists at
         // once (`LARP_COPY_PARALLEL`), sent in one call.
         if opt

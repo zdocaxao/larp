@@ -170,6 +170,18 @@ where
     ret
 }
 
+/// Whether `LARP_AUDIO_STEREO=1`.
+fn stereo_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_AUDIO_STEREO").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("audio: the title's spatial output asked for in stereo (LARP_AUDIO_STEREO=1)");
+        }
+        on
+    })
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -185,6 +197,19 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    // `LARP_AUDIO_STEREO=1`: the title's own force-stereo flag set before its
+    // initializer reads it, so it picks a stereo format for its spatial
+    // stream instead of a bed of many channels and objects: its audio thread
+    // (most of a processor in a busy street, the sound skipping when it falls
+    // behind) then mixes two channels, which the device plays as it would a
+    // bed folded down.
+    if stereo_asked() {
+        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
+        if !force_stereo_ptr.is_null() {
+            // SAFETY: the title's own flag byte in its mapped, writable image.
+            unsafe { force_stereo_ptr.write_volatile(1) };
+        }
+    }
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };

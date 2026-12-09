@@ -373,6 +373,10 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// `LARP_TABLE_CACHE=1` (`crate::draw`): transient tables built that
+    /// looked up the cache, and those that took a list from it.
+    CacheLookups,
+    CacheHits,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -481,6 +485,10 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         carry_check_text(v),
+    ) + &format!(
+        "; whole tables from the cache (LARP_TABLE_CACHE): {:.0} of {:.0} looked up",
+        at(N::CacheHits),
+        at(N::CacheLookups),
     )
 }
 

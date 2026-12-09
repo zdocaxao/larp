@@ -321,6 +321,40 @@ impl crate::host::Reuse for Views {
 
 #[cfg(test)]
 #[test]
+fn table_cache_finds_a_list_only_in_its_window_and_for_the_same_records() {
+    let record = |b: u64| Some([b, b + 1, b + 2, b + 3]);
+    let mut built = Built {
+        layout: 7,
+        count: 2,
+        entries: vec![0, 1],
+        records: vec![record(10), record(20)],
+        words: vec![100, 200],
+        at: vec![1, 2],
+        chunk: 3,
+        offset: 64,
+        ..Default::default()
+    };
+    let now = Counts::default();
+    let window: CacheWindow = (1, 2, 3, 4, 5);
+    let mut cache = TableCache::default();
+    cache.keep(window, &built, now);
+    cache.keys = vec![record(10), record(20)];
+    let c = cache.find(window, 7, 2).expect("the same records in the same window");
+    assert_eq!((c.words.clone(), c.chunk, c.offset), (vec![100, 200], 3, 64));
+    cache.keys = vec![record(10), record(30)];
+    assert!(cache.find(window, 7, 2).is_none(), "another record");
+    cache.keys = vec![record(10), record(20)];
+    assert!(cache.find(window, 8, 2).is_none(), "another layout");
+    assert!(cache.find((1, 9, 3, 4, 5), 7, 2).is_none(), "another host list");
+    assert!(cache.find(window, 7, 2).is_none(), "the window left empties the cache");
+    // A list with a single slot of its own is not kept.
+    built.entries[1] |= (Own::View as u32) << OWN_SHIFT;
+    cache.keep(window, &built, now);
+    assert!(cache.find(window, 7, 2).is_none(), "a list of its own's slot");
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires D3D12; a real host list"]
 fn keep_says_first_once_per_list() {
     let list = crate::host::host().unwrap().new_list().unwrap();
@@ -485,6 +519,10 @@ pub(crate) struct State {
     /// Recycled [`Built`] allocations for [`State::persistent`], capped so
     /// idle lists do not retain per-table scratch buffers indefinitely.
     built_pool: Vec<Box<Built>>,
+    /// Whole transient tables' lists built in the standing window, for a
+    /// table filled again with the same records (`LARP_TABLE_CACHE=1`,
+    /// [`TableCache`]).
+    table_cache: TableCache,
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
@@ -1045,6 +1083,166 @@ struct SlotTable {
 const BUILT_KEEP_BYTES: usize = 4 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
+
+/// `LARP_TABLE_CACHE=1`: a transient table filled with the very records of
+/// a table whose list was built in the same standing window takes that
+/// list ([`TableCache`]).
+fn table_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TABLE_CACHE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("descriptor tables: LARP_TABLE_CACHE=1, whole transient tables' lists reused in their window");
+        }
+        on
+    })
+}
+
+/// The window a list of [`TableCache`] stands in, as a built list stands
+/// ([`Built`]): the part of the title's list, the host list, the state's
+/// live serial, the view heap, and the count of staged slots moved.
+type CacheWindow = (u64, u64, u64, usize, u64);
+
+/// The most lists [`TableCache`] keeps in one window.
+const TABLE_CACHE_MOST: usize = 1024;
+
+/// Lists of whole transient tables built in one standing window
+/// ([`CacheWindow`]), by their layout and the 32 bytes of every entry's
+/// record: a table the title fills again with the same records (the same
+/// material drawn again, into another cascade or another pass) takes the
+/// list built for the first, as a list built from the fill before carries
+/// its entries ([`State::stand`]): its words lie in the same host list's
+/// scratch memory, which the list holds until its reset; its entries keep
+/// their owed work and how long it lasts (work owed again where a count
+/// moved, as a carried entry's). Only lists whose every entry carries (a
+/// staged view's slot or the null slot, bytes' place, constants read in
+/// place): a single slot of the list's own is taken again for its record.
+#[derive(Default)]
+struct TableCache {
+    window: Option<CacheWindow>,
+    by_key: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<KeyIsHash>>,
+    lists: Vec<CachedList>,
+    used: usize,
+    /// The records of the table looked up ([`TableCache::find`]).
+    keys: Vec<Option<[u64; 4]>>,
+}
+
+#[derive(Default, Clone)]
+struct CachedList {
+    layout: u64,
+    count: u32,
+    records: Vec<Option<[u64; 4]>>,
+    entries: Vec<u32>,
+    words: Vec<u32>,
+    at: Vec<u16>,
+    bytes: Vec<TableSlot>,
+    chunk: usize,
+    offset: u64,
+    counts: Counts,
+}
+
+/// A hasher for keys that are a hash already ([`TableCache`]).
+#[derive(Default)]
+struct KeyIsHash(u64);
+
+impl std::hash::Hasher for KeyIsHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+/// The key of a table's list in [`TableCache`]: its layout and its
+/// entries' records.
+fn table_key(layout: u64, records: &[Option<[u64; 4]>]) -> u64 {
+    let mut h = layout ^ 0x243F_6A88_85A3_08D3;
+    for r in records {
+        match r {
+            Some(r) => {
+                for &w in r {
+                    h = (h.rotate_left(29) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                }
+            }
+            None => h = (h.rotate_left(29) ^ 0xA5A5).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+    h ^ h >> 31
+}
+
+impl TableCache {
+    /// Empties the cache if `window` is not its window.
+    fn enter(&mut self, window: CacheWindow) {
+        if self.window != Some(window) {
+            self.window = Some(window);
+            self.by_key.clear();
+            self.used = 0;
+        }
+    }
+
+    /// The list kept in `window` for a table of `layout` and `count` slots
+    /// whose entries' records are `self.keys`.
+    fn find(&mut self, window: CacheWindow, layout: u64, count: u32) -> Option<&CachedList> {
+        self.enter(window);
+        let i = *self.by_key.get(&table_key(layout, &self.keys))? as usize;
+        let c = &self.lists[i];
+        (c.layout == layout && c.count == count && c.records == self.keys).then_some(c)
+    }
+
+    /// Keeps `built`'s list, built under `now` in `window`, if every entry
+    /// of it carries ([`TableCache`]).
+    fn keep(&mut self, window: CacheWindow, built: &Built, now: Counts) {
+        let carries = built.entries.iter().all(|&e| {
+            let k = e & crate::tablefill::INDEX;
+            match Own::of(e) {
+                Own::None => true,
+                Own::Place => {
+                    built.bytes.contains(&(k as TableSlot))
+                        || built.words.get(k as usize).is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
+                }
+                Own::View | Own::Refused => false,
+            }
+        });
+        if !carries || built.records.len() != built.entries.len() {
+            return;
+        }
+        self.enter(window);
+        let key = table_key(built.layout, &built.records);
+        let i = match self.by_key.get(&key) {
+            Some(&i) => i as usize,
+            None if self.used < TABLE_CACHE_MOST => {
+                let i = self.used;
+                self.used += 1;
+                if self.lists.len() <= i {
+                    self.lists.push(CachedList::default());
+                }
+                self.by_key.insert(key, i as u32);
+                i
+            }
+            None => return,
+        };
+        let c = &mut self.lists[i];
+        c.layout = built.layout;
+        c.count = built.count;
+        c.records.clear();
+        c.records.extend_from_slice(&built.records);
+        c.entries.clear();
+        c.entries.extend_from_slice(&built.entries);
+        c.words.clear();
+        c.words.extend_from_slice(&built.words);
+        c.at.clear();
+        c.at.extend_from_slice(&built.at);
+        c.bytes.clear();
+        c.bytes.extend_from_slice(&built.bytes);
+        (c.chunk, c.offset, c.counts) = (built.chunk, built.offset, now);
+    }
+}
 
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
     if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
@@ -5792,6 +5990,53 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
+            let window: CacheWindow = (self.part, list.id(), self.live.serial(), heap_key, now.moved);
+            let hit = table_cache_on() && layout != 0 && {
+                tablefill::add(N::CacheLookups, 1);
+                let cache = &mut self.table_cache;
+                cache.keys.clear();
+                for &e in &built.entries {
+                    let k = e & tablefill::INDEX;
+                    // SAFETY: an entry of the table in the view heap, 32 bytes.
+                    cache.keys.push(title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }));
+                }
+                match cache.find(window, layout, count) {
+                    Some(c) => {
+                        // Work that lasted until a count that moved is owed
+                        // again, as by a carried entry.
+                        let emptied = (c.counts.buffers, c.counts.textures) != (now.buffers, now.textures);
+                        let opened = c.counts.objects != now.objects;
+                        built.entries.clear();
+                        built.entries.extend(c.entries.iter().map(|&old| match Lasts::of(old) {
+                            Lasts::Counts if emptied => old | OWED,
+                            Lasts::Opening if opened => old | OWED,
+                            _ => old,
+                        }));
+                        built.words.clear();
+                        built.words.extend_from_slice(&c.words);
+                        built.at.clear();
+                        built.at.extend_from_slice(&c.at);
+                        built.bytes.clear();
+                        built.bytes.extend_from_slice(&c.bytes);
+                        built.records.clear();
+                        built.records.extend_from_slice(&c.records);
+                        (built.chunk, built.offset) = (c.chunk, c.offset);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if hit {
+                built.owe();
+                built.found.clear();
+                (built.part, built.list, built.live, built.heap, built.writes) =
+                    (self.part, list.id(), self.live.serial(), heap_key, writes);
+                (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+                tablefill::add(N::CacheHits, 1);
+                tablefill::add(N::Entries, built.entries.len() as u64);
+                // (The owed work of the entries this stage reads: below, as
+                // a standing list's.)
+            } else {
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -5896,6 +6141,9 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            if table_cache_on() && layout != 0 {
+                self.table_cache.keep(window, built, now);
+            }
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -5908,6 +6156,7 @@ impl State {
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
+            }
         }
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed

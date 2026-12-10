@@ -36,7 +36,7 @@ jobs:
         run: cargo test -p larp-gpu --lib -- table_cache threadcpu every_place_is_counted copy_stream causal_turn record_priority watches_meeting
 
       - name: Unit tests of the layer's own changes (larp-hle)
-        run: cargo test -p larp-hle --lib -- modules::apu:: modules::waits::
+        run: "cargo test -p larp-hle --lib -- modules::apu:: modules::waits::"
 
       - name: Build
         run: cargo build --release -p larp

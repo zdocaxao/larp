@@ -4585,7 +4585,7 @@ impl State {
             let look = |index: u32| -> Option<Picked> {
                 let handle = heap.handle(index)?;
                 let view = host.mirror(index, handle, true)?;
-                crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| {
                     let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
                     Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
                 })

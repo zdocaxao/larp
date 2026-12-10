@@ -2280,7 +2280,7 @@ fn watches_meeting<'a>(
             k += 1;
         }
         // Past the last change: no later watch meets one.
-        (k < joined.len()).then_some(((start, end), joined[k].0 < end))
+        (k < joined.len()).then(|| ((start, end), joined[k].0 < end))
     })
     .filter_map(|(watch, met)| met.then_some(watch))
 }

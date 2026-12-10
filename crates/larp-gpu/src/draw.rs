@@ -1989,6 +1989,7 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            watch_order: Default::default(),
             spans: Default::default(),
             views: 0,
             published: None,

@@ -2321,6 +2321,74 @@ fn heap_merge_line() {
     );
 }
 
+/// Since the last report line: the heap pass's nanoseconds before its
+/// slots' looks (the slots named, the walk), in the looks, in the spans'
+/// refreshes, the slots looked at, and the passes; said at each line with
+/// `LARP_THREAD_CPU` ([`heap_pass_line`]).
+static HEAP_PASS_PARTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn heap_pass_note(part: usize, n: u64) {
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| {
+        if crate::threadcpu::on() || heap_pass_mode() != 0 {
+            crate::threadcpu::on_line_ended(heap_pass_line);
+        }
+    });
+    HEAP_PASS_PARTS[part].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `LARP_HEAP_PASS_THREADS=<n>|ab<n>`: the heap pass's looks shared out to
+/// `n` threads (2 to 8) where a pass has 512 slots or more; `ab<n>`: that
+/// and one thread by turns, one report line each.
+fn heap_pass_mode() -> usize {
+    static MODE: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
+    let (ab, n) = *MODE.get_or_init(|| parse_heap_pass_threads(std::env::var("LARP_HEAP_PASS_THREADS").ok().as_deref()));
+    if ab && !HEAP_PASS_SPLIT_NOW.load(Ordering::Relaxed) { 0 } else { n }
+}
+
+fn parse_heap_pass_threads(text: Option<&str>) -> (bool, usize) {
+    let Some(text) = text.map(str::trim) else { return (false, 0) };
+    let (ab, rest) = match text.strip_prefix("ab") {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    match rest.trim().parse::<usize>() {
+        Ok(n) if (2..=8).contains(&n) => (ab, n),
+        _ => (false, 0),
+    }
+}
+
+static HEAP_PASS_SPLIT_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn heap_pass_threads(slots: usize) -> Option<usize> {
+    let n = heap_pass_mode();
+    (n >= 2 && slots >= 512).then_some(n)
+}
+
+fn heap_pass_line() {
+    let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let ab = std::env::var("LARP_HEAP_PASS_THREADS").is_ok_and(|v| v.trim().starts_with("ab"));
+    let split = if ab { HEAP_PASS_SPLIT_NOW.fetch_xor(true, Ordering::Relaxed) } else { heap_pass_mode() >= 2 };
+    let each = |ns: u64| ns as f64 / 1e6 / passes.max(1) as f64;
+    tracing::info!(
+        "heap pass: {passes} passes for the line above, each {:.2} ms before the looks, {:.2} ms in them, {:.2} ms in the spans' refreshes, {} slots looked at; looks {} (LARP_HEAP_PASS_THREADS)",
+        each(before),
+        each(looks),
+        each(spans),
+        slots / passes.max(1),
+        if split { "shared out" } else { "on one thread" },
+    );
+}
+
+#[test]
+fn heap_pass_threads_reads_n_and_ab() {
+    assert_eq!(parse_heap_pass_threads(Some("4")), (false, 4));
+    assert_eq!(parse_heap_pass_threads(Some("ab3")), (true, 3));
+    assert_eq!(parse_heap_pass_threads(Some("1")), (false, 0));
+    assert_eq!(parse_heap_pass_threads(Some("9")), (false, 0));
+    assert_eq!(parse_heap_pass_threads(None), (false, 0));
+}
+
 /// Since the last report line (with `LARP_HEAP_MERGE=ab`): the heap
 /// pass's passes and microseconds.
 static HEAP_BUFFER_PASSES_LINE: AtomicU64 = AtomicU64::new(0);
@@ -4505,7 +4573,45 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
-        for (n, &index) in slots.iter().enumerate() {
+        let looked_from = std::time::Instant::now();
+        heap_pass_note(0, started.elapsed().as_nanos() as u64);
+        heap_pass_note(3, slots.len() as u64);
+        let mut threaded = false;
+        // `LARP_HEAP_PASS_THREADS`: the slots' looks (each view's host slot
+        // and the copy it reads) shared out to threads of the pass's own,
+        // then set down here in order as the loop below would.
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(threads) = heap_pass_threads(slots.len()) {
+            let look = |index: u32| -> Option<Picked> {
+                let handle = heap.handle(index)?;
+                let view = host.mirror(index, handle, true)?;
+                crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+                    Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                })
+            };
+            let share = slots.len().div_ceil(threads);
+            let looked: Vec<Vec<Option<Picked>>> = std::thread::scope(|scope| {
+                let mut parts = slots.chunks(share);
+                let first = parts.next().unwrap_or(&[]);
+                let others: Vec<_> = parts
+                    .map(|part| scope.spawn(move || part.iter().map(|&i| look(i)).collect::<Vec<_>>()))
+                    .collect();
+                let mut all = vec![first.iter().map(|&i| look(i)).collect::<Vec<_>>()];
+                all.extend(others.into_iter().map(|h| h.join().unwrap_or_default()));
+                all
+            });
+            for (&index, now) in slots.iter().zip(looked.into_iter().flatten()) {
+                picks.update(index, now);
+            }
+            if let Some(why) = crate::descriptor::host::device_removed() {
+                GONE.store(true, Ordering::Relaxed);
+                tracing::error!(why, "host device: removed while buffer views of the heap were made (by the pass's threads)");
+                crate::host::log_removal_context();
+            }
+            threaded = true;
+        }
+        for (n, &index) in slots.iter().enumerate().take(if threaded { 0 } else { usize::MAX }) {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4589,6 +4695,8 @@ impl State {
             }
             picks.update(index, now);
         }
+        heap_pass_note(1, looked_from.elapsed().as_nanos() as u64);
+        let spans_from = std::time::Instant::now();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -4607,6 +4715,8 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        heap_pass_note(2, spans_from.elapsed().as_nanos() as u64);
+        heap_pass_note(4, 1);
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);

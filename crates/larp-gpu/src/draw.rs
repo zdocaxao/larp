@@ -4582,7 +4582,12 @@ impl State {
         // then set down here in order as the loop below would.
         #[cfg(not(feature = "diagnostics"))]
         if let Some(threads) = heap_pass_threads(slots.len()) {
-            let look = |index: u32| -> Option<Picked> {
+            // The heap by its address: a thread of the pass finds it, and its
+            // host heap, as every recording thread does (`descriptor::heap`).
+            let heap_at = std::ptr::from_ref(heap) as usize;
+            let look = move |index: u32| -> Option<Picked> {
+                let heap = crate::descriptor::heap(heap_at as crate::object::This);
+                let host = heap.host()?;
                 let handle = heap.handle(index)?;
                 let view = host.mirror(index, handle, true)?;
                 crate::descriptor::host::buffer_copy_watched(&view).map(|(found, watch)| {

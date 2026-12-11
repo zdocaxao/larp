@@ -52,6 +52,19 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
+/// [`CAP`], but for `LARP_LOG_DEBUG`: `1` lets a plain release build log
+/// debug lines too, `trace` every level, so `LARP_LOG` can ask a report's
+/// debug lines of one target (`LARP_LOG=info,larp_gpu::made=debug`) with
+/// no diagnostics build.
+fn cap() -> LevelFilter {
+    match std::env::var("LARP_LOG_DEBUG").as_deref().map(str::trim) {
+        _ if CAP == LevelFilter::TRACE => CAP,
+        Ok("1") => LevelFilter::DEBUG,
+        Ok(v) if v.eq_ignore_ascii_case("trace") => LevelFilter::TRACE,
+        _ => CAP,
+    }
+}
+
 /// The filter without `LARP_LOG`: info, and in a diagnostics build the
 /// debug lines of the layer's own crates (every target starting `larp`).
 const DEFAULT: &str = if cfg!(feature = "diagnostics") {
@@ -66,7 +79,7 @@ pub fn init() {
         std::env::var("RUST_LOG").ok(),
     );
     let _ = tracing_subscriber::registry()
-        .with(CAP)
+        .with(cap())
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()

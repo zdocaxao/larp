@@ -488,6 +488,11 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// another description than the one their footprints were worked out from
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Since the last report line, host textures made for placements by who
+/// needed them first ([`Maker`]): how many, nanoseconds making them, those
+/// over 100 us.
+pub(crate) static MADE_TIMED: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
@@ -575,6 +580,7 @@ impl Hosted {
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+                let making = std::time::Instant::now();
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
@@ -605,6 +611,13 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
+                let ns = making.elapsed().as_nanos() as u64;
+                let timed = &MADE_TIMED[by as usize];
+                timed[0].fetch_add(1, Relaxed);
+                timed[1].fetch_add(ns, Relaxed);
+                if ns > 100_000 {
+                    timed[2].fetch_add(1, Relaxed);
+                }
                 Some((texture, bytes))
             })
             .as_ref()

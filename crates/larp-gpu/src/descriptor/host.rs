@@ -1712,6 +1712,7 @@ impl HostHeap {
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         let _timing = began.map(MakeTiming::new);
+        let mut lap = timed.then(std::time::Instant::now);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -1739,7 +1740,9 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
+        make_lap(&mut lap, 0);
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+            make_lap(&mut lap, 1);
             return view;
         }
         let Some(view) = view else {
@@ -1835,6 +1838,7 @@ impl HostHeap {
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
             }
+            make_lap(&mut lap, 10);
             return None;
         };
         if !again && prev_made == key {
@@ -1859,6 +1863,7 @@ impl HostHeap {
             if event {
                 match crate::texevents::hold(handle, key, &view, for_draw) {
                     crate::texevents::Hold::Keep => {
+                        make_lap(&mut lap, 1);
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
                         // texture now; the making that ends the hold makes
@@ -1885,7 +1890,9 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
+            make_lap(&mut lap, 1);
             self.note_buffer(index, Some(&view));
+            make_lap(&mut lap, 2);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -1923,6 +1930,8 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
+            make_lap(&mut lap, 3);
+            let mut stage = 6;
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1940,12 +1949,14 @@ impl HostHeap {
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
+                stage = 4;
                 // A structure view: the host top level at its address
                 // (`crate::rt`, programs that pick it from the heap), its
                 // shift the mark those programs trace only a slot with.
                 crate::rt::show(handle, title, self.cpu(index))
                     .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
+                stage = 5;
                 // A placed texture of the registry (every such record was
                 // judged above): the texture `crate::texevents::hold` found
                 // for it, under which it noted the slot in the same step,
@@ -1967,6 +1978,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                stage = 7;
                 None
             } else {
                 let made_at = timed.then(std::time::Instant::now);
@@ -1985,6 +1997,7 @@ impl HostHeap {
                 }
                 made
             };
+            make_lap(&mut lap, stage);
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
@@ -2011,6 +2024,7 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
+            make_lap(&mut lap, 8);
             self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
@@ -2020,6 +2034,7 @@ impl HostHeap {
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
+            make_lap(&mut lap, 9);
         }
         Some(view)
     }
@@ -2342,6 +2357,47 @@ pub(crate) static MAKE_TIMED: std::sync::atomic::AtomicBool = std::sync::atomic:
 pub(crate) static MAKE_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// The kinds of view a draw's `make` is timed by ([`MAKE_KINDS`]).
+/// The names of [`MAKE_STAGES`]' rows: the stages of a draw's making of a
+/// host slot, in order.
+pub(crate) const MAKE_STAGE_NAMES: [&str; 11] = [
+    "reading the record",
+    "texture events' checks",
+    "noting the buffer",
+    "waiting for a texture",
+    "a structure's view",
+    "a placed texture's view",
+    "a view made",
+    "the sampler check",
+    "the null view",
+    "keeping its resource",
+    "a slot with no view",
+];
+
+/// With [`MAKE_TIMED`], since the last report line, by stage of a draw's
+/// making of a host slot ([`MAKE_STAGE_NAMES`]): how many, nanoseconds,
+/// those over 20 us and their nanoseconds.
+pub(crate) static MAKE_STAGES: [[std::sync::atomic::AtomicU64; 4]; 11] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 11];
+
+/// The time since `lap` to stage `stage` of [`MAKE_STAGES`]; `lap` starts
+/// the next stage. Nothing when not timed (`None`).
+fn make_lap(lap: &mut Option<std::time::Instant>, stage: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(at) = lap.as_mut() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let ns = (now - *at).as_nanos() as u64;
+    *at = now;
+    let row = &MAKE_STAGES[stage];
+    row[0].fetch_add(1, Relaxed);
+    row[1].fetch_add(ns, Relaxed);
+    if ns > 20_000 {
+        row[2].fetch_add(1, Relaxed);
+        row[3].fetch_add(ns, Relaxed);
+    }
+}
+
 pub(crate) const MAKE_KIND_NAMES: [&str; 7] =
     ["constant", "shader view of an object", "unordered view of an object", "placed buffer", "placed texture", "placed unordered", "other"];
 

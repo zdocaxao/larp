@@ -14858,6 +14858,7 @@ impl Host {
             // SAFETY: a live upload buffer, mapped whole.
             if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
                 note_buffer("upload", &buffer, size);
+                crate::made::at("upload buffer placed", size);
                 return Some((buffer, data.cast()));
             }
         }

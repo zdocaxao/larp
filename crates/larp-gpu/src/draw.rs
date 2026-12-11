@@ -2371,8 +2371,60 @@ fn heap_pass_threads(slots: usize) -> Option<usize> {
 /// nanoseconds of the makings over 20 µs.
 static LOOK_PARTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Since the last report line: of the heap pass's time before its looks,
+/// nanoseconds taking the picks' lock, reading the changes, naming the
+/// slots, sorting them; the passes over all slots; and the spans published
+/// and those refreshed.
+static HEAP_BEFORE_PARTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Since the last report line: heap passes by the thread that ran them.
+static PASS_THREADS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_pass_thread() {
+    // SAFETY: a plain query.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let mut threads = PASS_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    match threads.iter_mut().find(|t| t.0 == id) {
+        Some(t) => t.1 += 1,
+        None => threads.push((id, 1)),
+    }
+}
+
 fn heap_pass_line() {
     let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [b_lock, b_changes, b_named, b_sorted, b_all, spans_n, spans_refreshed] =
+        HEAP_BEFORE_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let mut threads = std::mem::take(&mut *PASS_THREADS.lock().unwrap_or_else(|e| e.into_inner()));
+    threads.sort_by_key(|t| std::cmp::Reverse(t.1));
+    let per = |ns: u64| ns as f64 / 1e6 / passes.max(1) as f64;
+    tracing::info!(
+        "heap pass before its looks, each: {:.2} ms taking the picks' lock, {:.2} reading the changes, {:.2} naming the slots, {:.2} sorting them; {b_all} passes over all slots; spans {:.0} each, {:.0} refreshed; passes by thread: {}",
+        per(b_lock),
+        per(b_changes),
+        per(b_named),
+        per(b_sorted),
+        spans_n as f64 / passes.max(1) as f64,
+        spans_refreshed as f64 / passes.max(1) as f64,
+        threads.iter().take(4).map(|(id, n)| format!("#{id} {n}")).collect::<Vec<_>>().join(", "),
+    );
+    let stages: Vec<String> = crate::descriptor::host::MAKE_STAGES
+        .iter()
+        .zip(crate::descriptor::host::MAKE_STAGE_NAMES)
+        .filter_map(|(row, name)| {
+            let [n, ns, slow, slow_ns] = row.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            (n > 0).then(|| format!("{name} {n} ({:.1} ms; {slow} over 20 us, {:.1} ms)", ns as f64 / 1e6, slow_ns as f64 / 1e6))
+        })
+        .collect();
+    tracing::info!("draws' makings of host slots by stage since the line above: {}", stages.join(", "));
+    let textures: Vec<String> = crate::texevents::MADE_TIMED
+        .iter()
+        .zip(["the texture thread", "a drain", "a slot's making"])
+        .map(|(row, who)| {
+            let [n, ns, slow] = row.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            format!("{who} {n} ({:.1} ms, {slow} over 100 us)", ns as f64 / 1e6)
+        })
+        .collect();
+    tracing::info!("host textures for placements made since the line above, by who needed them first: {}", textures.join(", "));
     let [mirror_ns, copy_ns, no_view, viewed, slow_ns] = LOOK_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::descriptor::host::MAKE_TIMED.store(true, Ordering::Relaxed);
     let [lock_ns, make_ns, makes, all_ns, unchanged, slow, slow_lock_ns, slow_ns_all] =
@@ -4528,6 +4580,14 @@ impl State {
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut before_lap = std::time::Instant::now();
+        let mut before_part = |part: usize| {
+            let now = std::time::Instant::now();
+            HEAP_BEFORE_PARTS[part].fetch_add((now - before_lap).as_nanos() as u64, Ordering::Relaxed);
+            before_lap = now;
+        };
+        HEAP_BEFORE_PARTS[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        note_pass_thread();
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4540,6 +4600,7 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        before_part(1);
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -4594,10 +4655,13 @@ impl State {
                 true
             }
         };
+        before_part(2);
         slots.sort_unstable();
         slots.dedup();
+        before_part(3);
         if all {
             why[3] = slots.len() as u64;
+            HEAP_BEFORE_PARTS[4].fetch_add(1, Ordering::Relaxed);
         }
         picks.seq = seq;
         picks.ended = ended;
@@ -4783,12 +4847,16 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
+        let mut refreshed = 0u64;
         for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() && !shadow.whole_due(frame) {
                 continue;
             }
+            refreshed += 1;
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        HEAP_BEFORE_PARTS[5].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_BEFORE_PARTS[6].fetch_add(refreshed, Ordering::Relaxed);
         heap_pass_note(2, spans_from.elapsed().as_nanos() as u64);
         heap_pass_note(4, 1);
         pass.finish();

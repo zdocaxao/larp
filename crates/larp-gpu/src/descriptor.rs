@@ -982,12 +982,40 @@ fn words_for(view: View) -> [u32; 2] {
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                VIEWS_TIMED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return placed_words(shape, address);
             }
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    if !crate::descriptor::host::MAKE_TIMED.load(std::sync::atomic::Ordering::Relaxed) {
+        return VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view);
+    }
+    let asked = std::time::Instant::now();
+    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let got = std::time::Instant::now();
+    let words = views.entry(view);
+    drop(views);
+    use std::sync::atomic::Ordering::Relaxed;
+    VIEWS_TIMED[0].fetch_add(1, Relaxed);
+    VIEWS_TIMED[1].fetch_add((got - asked).as_nanos() as u64, Relaxed);
+    VIEWS_TIMED[2].fetch_add(got.elapsed().as_nanos() as u64, Relaxed);
+    words
+}
+
+/// Since the last report line, with the make timing on: views named by
+/// their table entry ([`VIEWS`]), nanoseconds waiting for its lock,
+/// nanoseconds holding it; then the views named whole in their records.
+static VIEWS_TIMED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn views_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [n, waited, held, whole] = VIEWS_TIMED.each_ref().map(|c| c.swap(0, Relaxed));
+    tracing::info!(
+        "views the title made since the line above: {whole} named whole in their records, {n} by the views' table entry ({:.1} ms waiting for its lock, {:.1} ms holding it)",
+        waited as f64 / 1e6,
+        held as f64 / 1e6,
+    );
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them

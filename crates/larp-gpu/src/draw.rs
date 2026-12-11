@@ -3129,6 +3129,98 @@ fn slots_of_entries_walk_finds_what_searches_find() {
     }
 }
 
+/// The names of [`BIND_PARTS`]' rows: the parts of a bind, in order.
+const BIND_PART_NAMES: [&str; 6] =
+    ["pipeline, heaps and signature", "tables' lists", "memory by address", "user data", "root views", "root writable views"];
+
+/// With [`crate::descriptor::host::MAKE_TIMED`], since the last report
+/// line: nanoseconds by part of a bind ([`BIND_PART_NAMES`]), then binds
+/// and their nanoseconds in all.
+static BIND_PARTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Binds and their nanoseconds by recording thread (a place each, given at
+/// its first bind), since the last report line, with the threads' ids.
+static BIND_THREADS: [[AtomicU64; 3]; 32] = [const { [const { AtomicU64::new(0) }; 3] }; 32];
+static BIND_THREAD_NEXT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static BIND_THREAD_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// The laps of one bind ([`BIND_PARTS`]); nothing when not timed.
+struct BindLaps {
+    began: Option<std::time::Instant>,
+    at: Option<std::time::Instant>,
+}
+
+impl BindLaps {
+    fn new() -> Self {
+        let now = crate::descriptor::host::MAKE_TIMED.load(Ordering::Relaxed).then(std::time::Instant::now);
+        Self { began: now, at: now }
+    }
+
+    fn lap(&mut self, part: usize) {
+        if let Some(at) = self.at.as_mut() {
+            let now = std::time::Instant::now();
+            BIND_PARTS[part].fetch_add((now - *at).as_nanos() as u64, Ordering::Relaxed);
+            *at = now;
+        }
+    }
+
+    fn end(&self) {
+        let Some(began) = self.began else {
+            return;
+        };
+        let ns = began.elapsed().as_nanos() as u64;
+        BIND_PARTS[6].fetch_add(1, Ordering::Relaxed);
+        BIND_PARTS[7].fetch_add(ns, Ordering::Relaxed);
+        let at = BIND_THREAD_AT.with(|at| {
+            if at.get() == usize::MAX {
+                let n = BIND_THREAD_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
+                if n < BIND_THREADS.len() {
+                    // SAFETY: a plain query.
+                    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                    BIND_THREADS[n][2].store(u64::from(id), Ordering::Relaxed);
+                }
+                at.set(n);
+            }
+            at.get()
+        });
+        if let Some(row) = BIND_THREADS.get(at) {
+            row[0].fetch_add(1, Ordering::Relaxed);
+            row[1].fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+fn bind_line() {
+    let parts = BIND_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let binds = parts[6].max(1);
+    let each: Vec<String> = BIND_PART_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{name} {:.2}", parts[i] as f64 / 1e3 / binds as f64))
+        .collect();
+    let mut threads: Vec<(u64, u64, u64)> = BIND_THREADS
+        .iter()
+        .map(|r| (r[0].swap(0, Ordering::Relaxed), r[1].swap(0, Ordering::Relaxed), r[2].load(Ordering::Relaxed)))
+        .filter(|t| t.0 > 0)
+        .collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.1));
+    tracing::info!(
+        "binds since the line above: {} at {:.2} us each ({}, in us); by thread: {}",
+        parts[6],
+        parts[7] as f64 / 1e3 / binds as f64,
+        each.join(", "),
+        threads
+            .iter()
+            .take(10)
+            .map(|(n, ns, id)| format!("#{id} {n} binds {:.1} ms", *ns as f64 / 1e6))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+}
+
 /// Since the last report line: heap passes by the thread that ran them.
 static PASS_THREADS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
 
@@ -3143,6 +3235,8 @@ fn note_pass_thread() {
 }
 
 fn heap_pass_line() {
+    bind_line();
+    crate::descriptor::views_line();
     let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let [b_lock, b_changes, b_named, b_sorted, b_all, spans_n, spans_refreshed] =
         HEAP_BEFORE_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -4770,6 +4864,13 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let mut laps = BindLaps::new();
+        let done = self.bind_timed(list, p, compute, &mut laps);
+        laps.end();
+        done
+    }
+
+    fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool, laps: &mut BindLaps) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         crate::threadcpu::role(crate::threadcpu::Role::Record);
         crate::causal::at(crate::causal::Point::Bind);
@@ -4839,6 +4940,7 @@ impl State {
             }
             list.keep(&p.root);
         }
+        laps.lap(0);
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -4887,6 +4989,7 @@ impl State {
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
+            laps.lap(1);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
@@ -4914,6 +5017,7 @@ impl State {
             } else {
                 None
             };
+            laps.lap(2);
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -4944,6 +5048,7 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            laps.lap(3);
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -5038,6 +5143,7 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            laps.lap(4);
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -5086,6 +5192,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            laps.lap(5);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {

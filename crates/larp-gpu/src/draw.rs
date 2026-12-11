@@ -3231,6 +3231,39 @@ fn table_lazy_now() -> bool {
 
 static TABLE_LAZY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// `LARP_TABLE_PREFETCH=1|ab`: a build's entries' staged-view table entries
+/// asked for together before the entries are taken
+/// (`crate::descriptor::stage::prefetch`); `ab`, by turns, a report line
+/// each.
+fn table_prefetch_now() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_TABLE_PREFETCH").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok(v) if v.eq_ignore_ascii_case("ab") => 2,
+            _ => 0,
+        };
+        if mode == 2 {
+            crate::threadcpu::on_line_ended(table_prefetch_line);
+        }
+        if mode != 0 {
+            tracing::info!(ab = mode == 2, "descriptor tables: LARP_TABLE_PREFETCH, a build's staged entries asked for together");
+        }
+        mode
+    }) {
+        1 => true,
+        2 => TABLE_PREFETCH_ON.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+static TABLE_PREFETCH_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn table_prefetch_line() {
+    let on = TABLE_PREFETCH_ON.fetch_xor(true, Ordering::Relaxed);
+    tracing::info!("descriptor tables: staged entries {} for the line above (LARP_TABLE_PREFETCH)", if on { "asked for together" } else { "taken in turn" });
+}
+
 fn table_lazy_line() {
     let on = TABLE_LAZY_ON.fetch_xor(true, Ordering::Relaxed);
     tracing::info!("descriptor tables: entries no stage read {} for the line above (LARP_TABLE_LAZY)", if on { "left for later" } else { "taken at once" });
@@ -7447,6 +7480,19 @@ impl State {
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
+            }
+            // The staged views' table entries of those to be taken, asked
+            // for together first (`LARP_TABLE_PREFETCH`).
+            if staged_here && table_prefetch_now() {
+                for &e in &built.entries {
+                    let k = e & tablefill::INDEX;
+                    if title(k).is_some()
+                        && (!lazy || reads.has(k))
+                        && let Some(r) = crate::descriptor::staged_record(handle(k))
+                    {
+                        crate::descriptor::stage::prefetch(&r);
+                    }
+                }
             }
             part_lap(1, &mut pt);
             for i in 0..built.entries.len() {

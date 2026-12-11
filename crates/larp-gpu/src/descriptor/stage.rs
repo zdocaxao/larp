@@ -1394,6 +1394,23 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     }
 }
 
+/// Starts the load of the table entry that record `r` is taken by
+/// ([`take`]) without waiting for it: a list's entries asked for together
+/// before they are taken one by one wait for memory together, not each in
+/// turn (`crate::draw`, `LARP_TABLE_PREFETCH`). Nothing is read.
+#[inline]
+pub(crate) fn prefetch(r: &Record) {
+    #[cfg(target_arch = "x86_64")]
+    if r.generation >> KIND_SHIFT == 0
+        && let Some(e) = entry_made(r.i)
+    {
+        // SAFETY: a hint; the address is of a live entry.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(std::ptr::from_ref(e).cast());
+        }
+    }
+}
+
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {

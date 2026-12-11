@@ -23,7 +23,9 @@
 //! The folder is read once per process, at [`open`]; every file is checked
 //! then and a file that is not a usable container is refused with one
 //! line. A refused file, or a replacement whose bindings the host does not
-//! declare, leaves the translation in place.
+//! declare, leaves the translation in place, as does one whose program uses
+//! native 16-bit types (`float16_t`, `SFI0`) on a host device without native
+//! 16-bit shader operations ([`device_refusal`]).
 //!
 //! Beside a container, `<hash>.<stage>.views` declares the structure views
 //! the replacement traces with ray queries ([`View`]): what the translation
@@ -156,6 +158,8 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// Its program uses native 16-bit types ([`uses_native_16bit`]).
+    native_16bit: bool,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -166,6 +170,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
+    /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
+    counted: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -217,7 +224,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "rt-counts",
+        "rt-counts/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -307,23 +321,22 @@ fn switched_off() -> bool {
 }
 
 /// Whether a `LARP_SHADER_REPLACE` value is an off value: `0`, `off` or
-/// `none`, in any case, the spaces around it left out. (`OFF` was taken
-/// for a folder of that name, and `larp run` stopped at the start.)
+/// `none`, in any case, the spaces and quotes around it left out. (`OFF`
+/// was taken for a folder of that name, and `larp run` stopped at the start.)
 fn off_value(value: &str) -> bool {
-    let value = value.trim();
+    let value = value.trim().trim_matches('"').trim();
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
 
-/// The folder a `LARP_SHADER_REPLACE` value names, the spaces around it
-/// left out: a cmd line's `set X=<folder> && ...` keeps the one before
-/// `&&`, no Windows name ends in a space, and the folder with it could not
-/// be read, which stopped `larp run` at the start. Spaces alone name none
-/// (the default folders are looked for, as when it is unset).
+/// The folder a `LARP_SHADER_REPLACE` value names, the spaces and quotes
+/// around it left out as for the other folder variables
+/// ([`larp_core::config::env_path_value`]): a cmd line's `set X=<folder> &&
+/// ...` keeps the space before `&&`, `set X="<folder>"` keeps the quotes, and
+/// the folder with either could not be read, which stopped `larp run` at the
+/// start. Nothing left names none (the default folders are looked for, as
+/// when it is unset).
 fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
-    match value.to_str() {
-        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
-        None => Some(PathBuf::from(value)),
-    }
+    larp_core::config::env_path_value(value)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -501,6 +514,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        // Diagnostics builds only: plain builds never read `rt-counts/`.
+        with_counters = files.values().filter(|f| f.counted.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -561,6 +576,17 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        // The counters only a diagnostics build reads (`crate::rt`, positions):
+        // a plain build leaves the folder alone.
+        if cfg!(feature = "diagnostics")
+            && let Some(mut counted) =
+                load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
+        {
+            counted.wide =
+                load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
+                    .map(Box::new);
+            file.counted = Some(Box::new(counted));
         }
     }
 }
@@ -760,6 +786,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let native_16bit = uses_native_16bit(&c);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -770,13 +797,40 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes,
         digest_set,
         bindings,
+        native_16bit,
         views: Vec::new(),
         heap: false,
         interface: None,
         wide: None,
         od: None,
+        counted: None,
     };
     Ok(((hash, stage), file))
+}
+
+/// `SFI0`'s feature bit for native 16-bit (low precision) types, which dxc
+/// sets for a program compiled with `-enable-16bit-types` that uses them
+/// (`float16_t`, `uint16_t`).
+const SFI0_NATIVE_LOW_PRECISION: u64 = 1 << 18;
+
+/// Whether the container's program uses native 16-bit types (its `SFI0`
+/// feature bits), which only a device with native 16-bit shader operations
+/// runs.
+fn uses_native_16bit(c: &Container) -> bool {
+    c.part(FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .is_some_and(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")) & SFI0_NATIVE_LOW_PRECISION != 0)
+}
+
+/// Why a replacement cannot run on the host device, if it cannot: its
+/// program uses native 16-bit types (`uses`) and the device reports no
+/// native 16-bit shader operations (`device`, `crate::host::native_16bit_ops`).
+/// An unknown answer (no host device yet, as offline, or a failed query)
+/// refuses nothing: the pipeline's creation is then the test.
+fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
+    (uses && device == Some(false)).then_some(
+        "it uses native 16-bit types (float16_t) and the host device has no native 16-bit shader operations",
+    )
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -933,10 +987,22 @@ enum NvidiaShadowPolicy {
     SkipMissingOd,
 }
 
+/// DXIL byte-size ceiling below which the refactored structured `-O3`
+/// replacement for `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) avoids
+/// NVIDIA Blackwell 616-620 `ptxas` OOM (#249/#230/#520/#750). The legacy flat
+/// `-O3` DXIL is ~173 KB (~5,182 PHIs) and triggers `ptxas` OOM, whereas the
+/// structured `-O3` DXIL is ~41 KB (~269 PHIs) and compiles cleanly in ~244 ms /
+/// ~96 MB RAM. Any replacement larger than this ceiling keeps the `-Od` / skip
+/// safety fallback.
+const STRUCTURED_O3_MAX_BYTES: usize = 80_000;
+
 /// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
 /// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
-///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
-///   `SkipMissingOd` if `nvidia-od/` is absent).
+///   (#249/#230/#520/#750) on large flat `-O3` packs (`o3_bytes > STRUCTURED_O3_MAX_BYTES`);
+///   those automatically select the `-Od` sidecar (falling back to `SkipMissingOd`
+///   if `nvidia-od/` is absent).
+/// - Compact structured `-O3` replacements (`o3_bytes <= STRUCTURED_O3_MAX_BYTES`)
+///   compile cleanly on Blackwell 616-620 without OOM and are used directly (`UseO3`).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
 /// - `LARP_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
 fn nvidia_shadow_policy(
@@ -946,6 +1012,7 @@ fn nvidia_shadow_policy(
     driver_version: Option<u32>,
     is_blackwell: bool,
     has_od: bool,
+    o3_bytes: usize,
 ) -> NvidiaShadowPolicy {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
         return NvidiaShadowPolicy::UseO3;
@@ -963,6 +1030,9 @@ fn nvidia_shadow_policy(
         _ => {}
     }
     if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
+        if o3_bytes <= STRUCTURED_O3_MAX_BYTES {
+            return NvidiaShadowPolicy::UseO3;
+        }
         return if has_od {
             NvidiaShadowPolicy::UseOd
         } else {
@@ -991,14 +1061,24 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
+    // A diagnostics build's counters variant, when it has one for the heap in use.
+    let o3_variant = base.counted.as_deref().and_then(pick_heap_variant).or_else(|| pick_heap_variant(base));
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
-        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+        let o3_bytes = o3_variant.map_or(usize::MAX, |f| f.bytes.len());
+        match nvidia_shadow_policy(
+            hash,
+            stage,
+            env.as_deref(),
+            ver,
+            blackwell,
+            od_variant.is_some(),
+            o3_bytes,
+        ) {
             NvidiaShadowPolicy::SkipByOverride => {
                 tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
                 return None;
@@ -1035,6 +1115,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                         stage,
                         "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
                     );
+                } else if blackwell
+                    && ver.is_some_and(|v| (61600..62100).contains(&v))
+                    && o3_bytes <= STRUCTURED_O3_MAX_BYTES
+                {
+                    let driver = ver.map_or_else(
+                        || "unknown".to_owned(),
+                        |v| format!("{}.{:02}", v / 100, v % 100),
+                    );
+                    tracing::info!(
+                        hash,
+                        driver = %driver,
+                        o3_bytes,
+                        max_bytes = STRUCTURED_O3_MAX_BYTES,
+                        "shader replacement using compact structured -O3 variant directly on NVIDIA Blackwell 616-620 driver"
+                    );
                 }
                 o3_variant?
             }
@@ -1042,7 +1137,17 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: {why}; the translation is used"
+        );
+        return None;
+    }
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1055,6 +1160,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Translated pure-table shaders decode raw-view shifts from `t252` bits
+    // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
+    // HLSL shaders receive stripped `t252` words and still read `t253`, which
+    // the host always keeps populated.
+    if !with.root_srvs.contains(&SLOT_SHIFTS)
+        && file.bindings.iter().any(|b| {
+            b.kind == 4
+                && !b.structure
+                && b.space == ROOT_CBV_SPACE
+                && b.lower <= u32::from(SLOT_SHIFTS)
+                && u32::from(SLOT_SHIFTS) <= b.upper
+        })
+    {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1384,28 +1504,34 @@ mod tests {
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
         const H: &str = "191ecaed66eea3b1";
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false), NvidiaShadowPolicy::UseO3);
+        const LEGACY_O3: usize = 173_496;
+        const COMPACT_O3: usize = 40_712;
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false, LEGACY_O3), NvidiaShadowPolicy::UseO3);
 
+        // Legacy large flat -O3 keeps the Blackwell 616-620 -Od / skip safety fallback.
         for drv in [61656, 61664, 61692, 61714] {
-            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, LEGACY_O3), NvidiaShadowPolicy::UseOd);
             assert_eq!(
-                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false),
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, LEGACY_O3),
                 NvidiaShadowPolicy::SkipMissingOd
             );
+            // Compact structured -O3 avoids ptxas OOM and runs directly on Blackwell 616-620.
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, COMPACT_O3), NvidiaShadowPolicy::UseO3);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, COMPACT_O3), NvidiaShadowPolicy::UseO3);
         }
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true, COMPACT_O3), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false, COMPACT_O3), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true, COMPACT_O3), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, LEGACY_O3), NvidiaShadowPolicy::UseO3);
     }
 
     #[test]
@@ -1422,12 +1548,14 @@ mod tests {
         assert!(!called);
         assert!(uninitialized.get().is_none());
         assert_eq!((ver, blackwell), (None, false));
+        const LEGACY_O3: usize = 173_496;
+        const COMPACT_O3: usize = 40_712;
         assert_eq!(
-            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true, LEGACY_O3),
             NvidiaShadowPolicy::UseO3
         );
         assert_eq!(
-            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true),
+            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true, COMPACT_O3),
             NvidiaShadowPolicy::UseOd
         );
 
@@ -1436,9 +1564,103 @@ mod tests {
         let (ver, blackwell) = super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
         assert_eq!((ver, blackwell), (Some(61714), true));
         assert_eq!(
-            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true, LEGACY_O3),
             NvidiaShadowPolicy::UseOd
         );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true, COMPACT_O3),
+            NvidiaShadowPolicy::UseO3
+        );
+    }
+
+    #[test]
+    fn compact_structured_o3_bypasses_blackwell_od_fallback_at_ceiling() {
+        const H: &str = "191ecaed66eea3b1";
+        let at_ceiling = super::STRUCTURED_O3_MAX_BYTES;
+        let above_ceiling = at_ceiling + 1;
+
+        for drv in [61600, 61664, 61714, 62099] {
+            // Compact structured -O3 (<= STRUCTURED_O3_MAX_BYTES) runs directly on Blackwell 616-620,
+            // even when no -Od sidecar is present.
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, at_ceiling),
+                NvidiaShadowPolicy::UseO3
+            );
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, at_ceiling),
+                NvidiaShadowPolicy::UseO3
+            );
+            // Any pack above the ceiling keeps the -Od / skip safety guard against ptxas OOM.
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, above_ceiling),
+                NvidiaShadowPolicy::UseOd
+            );
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, above_ceiling),
+                NvidiaShadowPolicy::SkipMissingOd
+            );
+            // Explicit user overrides remain honored for compact packs too.
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", Some("od"), Some(drv), true, true, at_ceiling),
+                NvidiaShadowPolicy::UseOd
+            );
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", Some("0"), Some(drv), true, true, at_ceiling),
+                NvidiaShadowPolicy::SkipByOverride
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_16bit_tests {
+    use super::{Container, device_refusal, uses_native_16bit};
+
+    /// A container of one `SFI0` part holding `flags`.
+    fn with_features(flags: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DXBC");
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&52u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"SFI0");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn the_native_low_precision_feature_bit_is_read_from_sfi0() {
+        // What dxc 1.10 writes for a cs_6_6 program using float16_t with
+        // -enable-16bit-types (0x40000), alone and with other feature bits beside it.
+        for flags in [0x4_0000, 0x4_0000 | 0x4000 | 0x2] {
+            let bytes = with_features(flags);
+            assert!(uses_native_16bit(&Container::parse(&bytes).unwrap()), "{flags:#x}");
+        }
+        for flags in [0, 0x4000 | 0x2, 0x10] {
+            let bytes = with_features(flags);
+            assert!(!uses_native_16bit(&Container::parse(&bytes).unwrap()), "{flags:#x}");
+        }
+        // No SFI0 part: nothing is required.
+        let mut none = with_features(0);
+        none.truncate(32);
+        none[24..28].copy_from_slice(&32u32.to_le_bytes());
+        none[28..32].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!uses_native_16bit(&Container::parse(&none).unwrap()));
+    }
+
+    #[test]
+    fn only_a_device_known_to_lack_native_16bit_ops_refuses_a_16bit_replacement() {
+        assert!(device_refusal(true, Some(false)).is_some_and(|why| why.contains("16-bit")));
+        assert_eq!(device_refusal(true, Some(true)), None);
+        // Unknown (no host device yet, offline translate, failed query): not refused here.
+        assert_eq!(device_refusal(true, None), None);
+        for device in [Some(false), Some(true), None] {
+            assert_eq!(device_refusal(false, device), None);
+        }
     }
 }
 
@@ -1450,7 +1672,7 @@ mod env_tests {
 
     #[test]
     fn the_off_values_are_read_whatever_their_case_and_spaces() {
-        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 ", "\"off\""] {
             assert!(off_value(v), "{v:?} turns the replacements off");
         }
         for v in ["1", r"D:\shaders", "offline"] {
@@ -1464,7 +1686,13 @@ mod env_tests {
         // before `&&`; Windows names never end in a space.
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
-        // Only spaces: as if unset, the default folders are looked for.
+        // cmd keeps the quotes of `set X="D:\My Games\shader-replace"`.
+        assert_eq!(
+            named_folder(OsStr::new(r#""D:\My Games\shader-replace" "#)),
+            Some(PathBuf::from(r"D:\My Games\shader-replace"))
+        );
+        // Only spaces or quotes: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+        assert_eq!(named_folder(OsStr::new(r#""""#)), None);
     }
 }

@@ -110,9 +110,13 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
-        for m in mouse::CONTROLS {
-            if let Some(text) = mouse::binding_text(m.key) {
-                out.push(entry(CONTROLS_SECTION, m.key, text));
+        for key in mouse::CONTROLS
+            .iter()
+            .map(|m| m.key)
+            .chain(mouse::INI_ONLY_BINDINGS.iter().copied())
+        {
+            if let Some(text) = mouse::binding_text(key) {
+                out.push(entry(CONTROLS_SECTION, key, text));
             }
         }
     }
@@ -315,10 +319,14 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(m) => plan.controls.vehicle_auto_center = Some(m),
                     None => bad(&mut plan),
                 },
-                key => match mouse::CONTROLS.iter().find(|m| m.key == key) {
+                key => match mouse::binding_spec(key) {
                     None => plan.ignored.push(name),
-                    Some(m) => match mouse::clean_binding(&l.value) {
-                        Some(text) => plan.controls.binds.push((m.key, text)),
+                    Some((key, _)) if mouse::INI_ONLY_BINDINGS.contains(&key)
+                        && l.value.eq_ignore_ascii_case("default") => {
+                        plan.controls.binds.push((key, None));
+                    }
+                    Some((key, _)) => match mouse::clean_binding(&l.value) {
+                        Some(text) => plan.controls.binds.push((key, Some(text))),
                         None => bad(&mut plan),
                     },
                 },
@@ -363,12 +371,10 @@ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
         && !(key == "ds_haptics" && haptics_live)
 }
 
-/// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
-        || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
+/// Whether the Controls values to import wait for the next start: only the vehicle camera's
+/// auto-center, without its hook (keyboard driving applies at once).
+fn controls_need_restart(c: &ControlsImport, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
+    !hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now)
 }
 
 /// Puts a checked plan into the menu: every value through the menu's own
@@ -431,7 +437,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     // Read before the import changes them: what runs now against what is asked.
     let controls_restart = controls_need_restart(
         &controls,
-        crate::vehicle::keyboard_driving(),
         mouse::vehicle_auto_center_mode(),
         crate::vehicle::auto_center_hook_active(),
     );
@@ -777,10 +782,148 @@ mod tests {
         assert_eq!(c.vehicle_auto_center, Some(AutoCenterMode::Auto));
         assert_eq!(
             c.binds,
-            [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
+            [("move_up", Some("Up".to_owned())), ("enter_vehicle", Some("F, E".to_owned())), ("jump", Some("none".to_owned()))]
         );
         assert_eq!(c.keyboard_driving, Some(true));
         assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
+    }
+
+    #[test]
+    fn auxiliary_bindings_restore_custom_keys_and_defaults() {
+        let text = render(&[
+            entry(CONTROLS_SECTION, "profile", "custom"),
+            entry(CONTROLS_SECTION, "map", "none"),
+            entry(CONTROLS_SECTION, "confirm", "F8"),
+            entry(CONTROLS_SECTION, "cancel", "default"),
+        ]);
+        let planned = plan(&parse(&text).unwrap());
+        assert!(planned.skipped.is_empty() && planned.ignored.is_empty());
+        assert_eq!(
+            planned.controls.binds,
+            [("map", Some("none".to_owned())), ("confirm", Some("F8".to_owned())), ("cancel", None)]
+        );
+    }
+
+    #[test]
+    fn custom_and_classic_backups_restore_their_controls_on_disk() {
+        let ini = b"profile = custom\nmelee = Mouse3, B, Mouse3\nconfirm = F8\npause = F7\nmap = none\nextra_key = keep\n";
+        super::super::look::tests::with_controls(ini, |state, path| {
+            let backup = || plan(&parse(&render(&snapshot(state))).unwrap()).controls;
+            let custom = backup();
+            assert_eq!(custom.profile, Some(Profile::Custom));
+
+            mouse::set_profile(Profile::Classic).unwrap();
+            let classic = backup();
+            assert_eq!(classic.profile, Some(Profile::Classic));
+            assert!(classic.binds.is_empty());
+
+            mouse::import_controls(&custom).unwrap();
+            assert_eq!(mouse::profile(), Profile::Custom);
+            let saved = std::fs::read_to_string(path).unwrap();
+            for expected in ["melee = Mouse3, B", "confirm = F8", "pause = F7", "map = none", "extra_key = keep"] {
+                assert!(saved.lines().any(|line| line == expected), "{expected}");
+            }
+            assert!(!saved.lines().any(|line| line.starts_with("cancel =")));
+
+            mouse::import_controls(&classic).unwrap();
+            assert_eq!(mouse::profile(), Profile::Classic);
+            let saved = std::fs::read_to_string(path).unwrap();
+            for expected in ["confirm = ENTER", "cancel = BACKSPACE", "pause = P", "map = none", "extra_key = keep"] {
+                assert!(saved.lines().any(|line| line == expected), "{expected}");
+            }
+            assert!(!saved.lines().any(|line| line.starts_with("melee =")));
+        });
+    }
+
+    #[test]
+    fn custom_backup_uses_effective_legacy_binding_precedence() {
+        let ini = b"profile = custom\nmove_up = W\nmoveup = Up, Mouse4\nright_stick_up = I\nrightstickup = F8, Mouse5\n";
+        super::super::look::tests::with_controls(ini, |state, path| {
+            // The runtime resolves legacy spellings first. The backup must export
+            // those effective keys rather than the conflicting canonical values.
+            let text = render(&snapshot(state));
+            let planned = plan(&parse(&text).expect("our own export parses"));
+            assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+            assert!(planned.ignored.is_empty(), "{:?}", planned.ignored);
+            assert!(
+                planned
+                    .controls
+                    .binds
+                    .contains(&("move_up", Some("Up, Mouse4".to_owned()))),
+                "{:?}",
+                planned.controls.binds
+            );
+            assert!(
+                planned
+                    .controls
+                    .binds
+                    .contains(&("right_stick_up", Some("F8, Mouse5".to_owned()))),
+                "{:?}",
+                planned.controls.binds
+            );
+
+            mouse::import_controls(&planned.controls).unwrap();
+            let saved = std::fs::read_to_string(path).unwrap();
+            for expected in ["move_up = Up, Mouse4", "right_stick_up = F8, Mouse5"] {
+                assert!(saved.lines().any(|line| line == expected), "{expected}\n{saved}");
+            }
+            assert!(!saved.lines().any(|line| line.starts_with("moveup =")));
+            assert!(!saved.lines().any(|line| line.starts_with("rightstickup =")));
+            assert_eq!(mouse::format_binding("move_up"), "Up, Mouse4");
+            assert_eq!(mouse::format_binding("right_stick_up"), "F8, Mouse5");
+        });
+    }
+
+    fn assert_canonical_binding_backup(ini: &[u8], expected: [&str; 3]) {
+        super::super::look::tests::with_controls(ini, |state, path| {
+            let text = render(&snapshot(state));
+            let planned = plan(&parse(&text).expect("our own export parses"));
+            assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+            assert!(planned.ignored.is_empty(), "{:?}", planned.ignored);
+            let keys = ["menu", "view", "flight_throttle_up"];
+            for (key, name) in keys.into_iter().zip(expected) {
+                assert!(
+                    planned
+                        .controls
+                        .binds
+                        .contains(&(key, Some(name.to_owned()))),
+                    "{key} = {name} in {text}"
+                );
+            }
+
+            mouse::import_controls(&planned.controls).unwrap();
+            let saved = mouse::parse_ini_text(&std::fs::read_to_string(path).unwrap());
+            for (key, name) in keys.into_iter().zip(expected) {
+                assert_eq!(saved.get(key).map(String::as_str), Some(name), "{key}");
+            }
+            for alias in ["start", "back", "select", "flightthrottleup"] {
+                assert!(!saved.contains_key(alias), "{alias}");
+            }
+        });
+    }
+
+    #[test]
+    fn custom_backup_prefers_canonical_bindings() {
+        assert_canonical_binding_backup(
+            b"profile = custom\nmenu = F6\nstart = F7, F7\nview = F8\nback = F9\nselect = F10, F10\nflight_throttle_up = F2\nflightthrottleup = F3, F3\n",
+            ["F6", "F8", "F2"],
+        );
+    }
+
+    #[test]
+    fn custom_backup_falls_back_to_legacy_aliases_when_canonical_is_invalid() {
+        assert_canonical_binding_backup(
+            b"profile = custom\nmenu = NotAKey\nstart = F7, F7\nview = NotAKey\nback = NotAKey\nselect = F10, F10\nflight_throttle_up = NotAKey\nflightthrottleup = F3, F3\n",
+            ["F7", "F10", "F3"],
+        );
+    }
+
+    #[test]
+    fn custom_backup_preserves_explicitly_unbound_canonical_bindings() {
+        assert_canonical_binding_backup(
+            b"profile = custom\nmenu = none\nstart = F7\nview = unbound\nback = F9\nselect = F10\nflight_throttle_up = none\nflightthrottleup = F3\n",
+            ["none", "none", "none"],
+        );
     }
 
     #[test]
@@ -929,7 +1072,7 @@ mod tests {
         assert_eq!(planned.starts.len(), 1);
         assert_eq!(STARTS[planned.starts[0].0].values[planned.starts[0].1].0, v1);
         assert_eq!(planned.controls.sensitivity, Some(2.0));
-        assert_eq!(planned.controls.binds, [("move_up", "Down".to_owned())]);
+        assert_eq!(planned.controls.binds, [("move_up", Some("Down".to_owned()))]);
         assert_eq!(planned.count(), 1 + 1 + 1 + 2);
         // A later bad line is the one that counts: the earlier good value is not applied.
         let text = "[larp-settings]\nversion = 1\n[menu]\nsee = 40\nsee = banana\n";
@@ -952,18 +1095,18 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_driving_and_the_auto_center_without_its_hook_ask_for_a_restart() {
+    fn only_the_auto_center_without_its_hook_asks_for_a_restart() {
         let none = ControlsImport::default();
         let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
-        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
-        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        assert!(!controls_need_restart(&none, AutoCenterMode::Auto, false));
+        // Keyboard driving applies at once.
+        assert!(!controls_need_restart(&drive(true), AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(false), AutoCenterMode::Auto, false));
         // The auto-center is live with its hook, a restart without it.
-        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
-        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), AutoCenterMode::Auto, false));
     }
 
     #[test]

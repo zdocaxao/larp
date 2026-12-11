@@ -241,6 +241,134 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertIn("csv_unreadable", report["flags"])
 
+    def test_cut_off_csv_still_writes_a_report(self):
+        # A writer killed mid-field can leave a quoted field beyond csv's size limit.
+        csv_text = support.make_csv([16.7] * 10) + '"' + ("x" * 200_000)
+        code, report, _, _ = self.run_case(csv_text=csv_text)
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("csv_malformed", report["flags"])
+
+    def test_gpu_is_the_adapter_larp_ran_on(self):
+        line = ("2026-12-06T12:00:01.000000Z \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::host\x1b[0m\x1b[2m:\x1b[0m host device: "
+                "selected high-performance adapter \x1b[3madapter\x1b[0m\x1b[2m=\x1b[0mAMD Radeon RX 7600 "
+                "\x1b[3mvendor\x1b[0m\x1b[2m=\x1b[0m0x1002 \x1b[3mvram_mb\x1b[0m\x1b[2m=\x1b[0m8176\n")
+        _, report, _, _ = self.run_case(log_text=line + support.GOOD_LOG)
+        # nvidia-smi's GPU (the fake host's) is not the one larp used, so its driver is not this GPU's either.
+        self.assertEqual(report["host"]["gpu"], "AMD Radeon RX 7600")
+        self.assertIsNone(report["host"]["driver"])
+        same = line.replace("AMD Radeon RX 7600", "Test GPU")
+        _, report, _, _ = self.run_case(log_text=same + support.GOOD_LOG)
+        self.assertEqual(report["host"]["driver"], support.FAKE_HOST["driver"])
+        _, report, _, _ = self.run_case()
+        self.assertEqual(report["host"]["gpu"], "Test GPU")
+
+    def test_gpu_and_driver_come_from_larps_gpu_line(self):
+        # host.rs card_line's own test strings; larp prints this line for the device's card on every path,
+        # the default-adapter fallback (no adapter trace) included.
+        nvidia = ("gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 "
+                  "(NVIDIA 591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB\n")
+        amd = ("gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver 31.0.24033.1003, "
+               "16368 MB of its own memory, budget not given by the system\n")
+        unknown = ("gpu            Test GPU (vendor 0x10de, device 0x2d19), driver version not given by the system, "
+                   "7899 MB of its own memory, budget not given by the system\n")
+        trace = ("2026-12-06T12:00:01Z INFO larp_gpu::host: host device: selected high-performance adapter "
+                 "adapter=AMD Radeon RX 7600 vendor=0x1002 vram_mb=8176\n")
+        for log, gpu, driver in (
+            (nvidia, "NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+            (amd, "AMD Radeon RX 7800 XT", "31.0.24033.1003"),
+            # The line wins over the adapter trace, and an unknown driver stays unknown even when nvidia-smi
+            # on the analysis PC names the same model.
+            (trace + amd, "AMD Radeon RX 7800 XT", "31.0.24033.1003"),
+            (unknown, "Test GPU", None),
+            ("\x1b[0m" + nvidia, "NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+        ):
+            with self.subTest(log=log[:40]):
+                _, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG)
+                self.assertEqual(report["host"]["gpu"], gpu)
+                self.assertEqual(report["host"]["driver"], driver)
+
+    def test_w3_adapter_not_named_fallback_is_unknown(self):
+        # host.rs say_card's None path: larp says it does not know its card, so nvidia-smi's GPU must not
+        # be substituted for the (unknown) one larp ran on.
+        fallback = "gpu            the adapter of the host device is not named by the system\n"
+        nvidia = ("gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 "
+                  "(NVIDIA 591.44), 7899 MB of its own memory\n")
+        code, report, _, _ = self.run_case(log_text=fallback + support.GOOD_LOG)
+        self.assertEqual(code, 0)
+        self.assertIsNone(report["host"]["gpu"])
+        self.assertIsNone(report["host"]["driver"])
+        self.assertEqual(analyze.parse_log_text(fallback)["card"], (None, None))
+        # Last gpu line wins, in either order.
+        _, report, _, _ = self.run_case(log_text=fallback + nvidia + support.GOOD_LOG)
+        self.assertEqual(report["host"]["gpu"], "NVIDIA GeForce RTX 5060 Laptop GPU")
+        _, report, _, _ = self.run_case(log_text=nvidia + fallback + support.GOOD_LOG)
+        self.assertIsNone(report["host"]["gpu"])
+        self.assertIsNone(report["host"]["driver"])
+
+    def test_w5_cp1251_russian_advisor_is_not_device_removed(self):
+        # Russian Windows writes the console code page (cp1251), not UTF-8 or cp1252: decoding it as cp1252
+        # mojibakes the [советник] tag, so the advisor's quoted 0x887A0005 reads as a real device removal.
+        ru = ("[советник] Shader heap NVIDIA стоит на 512 МиБ по умолчанию "
+              "(может вызвать вылет 0x887A0005 Device Lost).\n")
+        paths = support.write_run(self.dir, tag="cp1251")
+        paths["log"].write_bytes(ru.encode("cp1251") + support.GOOD_LOG.encode("ascii"))
+        self.assertIn("[советник]", analyze.read_text(paths["log"]))
+        code, report, _ = support.run_analyze(paths)
+        self.assertEqual(code, 0)
+        self.assertNotIn("device_removed", report["flags"])
+        # A Western cp1252 log still decodes as cp1252 (utf-8 first, cp1252 last), accents intact.
+        fr = "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).\n"
+        paths = support.write_run(self.dir, tag="cp1252")
+        paths["log"].write_bytes(fr.encode("cp1252") + support.GOOD_LOG.encode("ascii"))
+        self.assertIn("à", analyze.read_text(paths["log"]))
+        code, report, _ = support.run_analyze(paths)
+        self.assertEqual(code, 0)
+        self.assertNotIn("device_removed", report["flags"])
+
+    def test_w4_wrapped_card_and_adapter_lines_are_rejoined(self):
+        import textwrap
+
+        card = ("gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 "
+                "(NVIDIA 591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB")
+        amd = ("gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver 31.0.24033.1003, "
+               "16368 MB of its own memory, budget not given by the system")
+        adapter_line = ("2026-12-06T12:00:01Z INFO larp_gpu::host: host device: selected high-performance adapter "
+                        "adapter=AMD Radeon RX 7600 vendor=0x1002 vram_mb=8176")
+
+        def hard(line, width):
+            return [line[i:i + width] for i in range(0, len(line), width)]
+
+        def words(line, width):
+            return textwrap.wrap(line, width=width, break_long_words=True, break_on_hyphens=False)
+
+        for width in (120, 80):
+            for wrap in (hard, words):
+                with self.subTest(width=width, wrap=wrap.__name__):
+                    card_text = "\n".join(wrap(card, width)) + "\n"
+                    self.assertEqual(
+                        analyze.parse_log_text(card_text + support.GOOD_LOG)["card"],
+                        ("NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+                    )
+                    adapter_text = "\n".join(wrap(adapter_line, width)) + "\n"
+                    self.assertEqual(
+                        analyze.parse_log_text(adapter_text + support.GOOD_LOG)["adapter"],
+                        "AMD Radeon RX 7600",
+                    )
+        # Joining happens before last-wins selection, per logical line: the wrapped second card line wins.
+        wrapped_second = "\n".join(hard(card, 80)) + "\n"
+        self.assertEqual(
+            analyze.parse_log_text(amd + "\n" + wrapped_second + support.GOOD_LOG)["card"],
+            ("NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+        )
+        # Uppercase hex ids (the producer writes lowercase) and CR-only line endings, in the same hunk.
+        upper = card.replace("0x10de", "0x10DE").replace("0x2d19", "0x2D19")
+        cr_text = upper + "\r" + support.GOOD_LOG.replace("\n", "\r")
+        self.assertEqual(
+            analyze.parse_log_text(cr_text)["card"],
+            ("NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+        )
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):
@@ -792,16 +920,47 @@ class AnalyzeTests(unittest.TestCase):
                 code, report, _, paths = self.run_case(**kwargs)
                 validator.validate(json.loads(paths["report"].read_text(encoding="utf-8")))
 
+    def test_windows_gpu_without_nvidia_smi(self):
+        from unittest import mock
+        gpu = {"Name": "AMD Radeon RX 7800 XT", "DriverVersion": "32.0.32029.2010"}
+        result = mock.Mock(returncode=0, stdout="CPU\n" + json.dumps([gpu]))
+        with mock.patch.object(analyze.sys, "platform", "win32"), \
+                mock.patch.object(analyze.subprocess, "run", side_effect=[OSError(), result]) as run:
+            _, detected_gpu, detected_driver = analyze._host_hardware()
+        self.assertEqual((detected_gpu, detected_driver), (gpu["Name"], gpu["DriverVersion"]))
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("Win32_VideoController", run.call_args.args[0][-1])
+
+    def test_windows_gpu_ambiguous_or_malformed(self):
+        from unittest import mock
+        cards = [{"Name": "Integrated"}, {"Name": "Discrete"}]
+        for data in (json.dumps(cards), "[]", "invalid"):
+            result = mock.Mock(returncode=0, stdout="CPU\n" + data)
+            with self.subTest(data=data), mock.patch.object(analyze.sys, "platform", "win32"), \
+                    mock.patch.object(analyze.subprocess, "run", side_effect=[OSError(), result]):
+                self.assertEqual(analyze._host_hardware(), ("CPU", None, None))
+        invalid = [{"Name": "GPU", "DriverVersion": "bad"}]
+        self.assertEqual(analyze._single_cim_gpu(invalid), ("GPU", None))
+
+    def test_nvidia_smi_skips_video_controller_query(self):
+        from unittest import mock
+        smi = mock.Mock(returncode=0, stdout="NVIDIA GPU, 555.12\n")
+        cpu = mock.Mock(returncode=0, stdout="CPU\n")
+        with mock.patch.object(analyze.sys, "platform", "win32"), \
+                mock.patch.object(analyze.subprocess, "run", side_effect=[smi, cpu]) as run:
+            self.assertEqual(analyze._host_hardware(), ("CPU", "NVIDIA GPU", "555.12"))
+        self.assertNotIn("Win32_VideoController", run.call_args.args[0][-1])
+
     def test_cpu_name_reads_cim(self):
         from unittest import mock
         result = mock.Mock(returncode=0, stdout="AMD Ryzen 7 5800X 8-Core Processor\n")
         with mock.patch.object(analyze.subprocess, "run", return_value=result):
-            self.assertEqual(analyze._cpu_name(), "AMD Ryzen 7 5800X 8-Core Processor")
+            self.assertEqual(analyze._host_hardware()[0], "AMD Ryzen 7 5800X 8-Core Processor")
 
     def test_cpu_name_falls_back_on_error(self):
         from unittest import mock
         with mock.patch.object(analyze.subprocess, "run", side_effect=OSError("no powershell")):
-            self.assertEqual(analyze._cpu_name(), analyze.platform.processor() or None)
+            self.assertEqual(analyze._host_hardware()[0], analyze.platform.processor() or None)
 
     # -- schema ---------------------------------------------------------------------
 

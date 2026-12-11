@@ -15,9 +15,32 @@ tool compares instants in UTC and writes UTC timestamps ending in `Z`.
 It rejects missing offsets, invalid timestamps and empty or reversed intervals.
 
 The CSV keeps individual reports, selected by the timestamp of the presentation
-summary. The JSON gives FPS from frame-weighted milliseconds, the median of
-window P95 values and the largest reported interval. A full-run P95 cannot be
-reconstructed from window percentiles. Boundaries select whole reports.
+summary. The JSON reports two frame rates:
+
+- `fps` uses the host's logged `ms/frame`, rounded to 0.1 ms. The tool weights
+  this value by each report's frame count before converting to FPS. Since
+  [#2039](https://github.com/larpcity/larp/pull/2039), the host logs the
+  average over the whole reporting window. Earlier builds logged the last
+  one-second sample in each window.
+- `present_fps` divides the number of measured present intervals
+  (`present_frames`) by their combined duration in seconds, using the
+  microsecond totals directly. A report without `total interval` contributes
+  to `fps` but contributes no intervals to `present_frames`. If none of the
+  selected reports has a total, `present_frames` is zero and `present_fps` is null.
+
+For example, 60 intervals spanning exactly one second give `present_fps` of
+60.00. A logged average of 16.7 ms/frame gives `fps` of 59.88 for that window.
+The JSON also gives the median of window P95 values and the largest reported
+interval. A full-run P95 cannot be reconstructed from window percentiles.
+Boundaries select whole reports.
+
+Compare `interval_change_p95_ms` in the CSV when two windows have similar FPS
+but one looks less smooth. It is the 95th percentile of the absolute difference
+between consecutive title-present intervals in that window, in milliseconds.
+The JSON gives the median of these window P95s and the number of windows with
+a measurement. Older logs without the change statistic leave it blank.
+These timings describe title presents; display scanout and generated frames
+need a separate measurement.
 
 Optional GPU columns need `LARP_CARD_TIMES=1` and a matching frame count.
 The logger lists only the heaviest zones. A missing zone stays unknown and
@@ -32,3 +55,21 @@ frame time. [Measurements and settings from #4172](https://github.com/larpcity/l
 When the log includes the card-memory summary, the CSV also records per-window
 VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and
 shared-memory use, their peak budget percentages, and per-field coverage.
+
+## Compare host-memory captures
+
+`memory_ab.py` compares two timestamped `memory.csv` files, such as those
+produced by the host-memory sampler. It reports medians and tail/boundary
+values for private commit, the sampler's resident-memory field, available physical RAM,
+system commit headroom, optional host-allocation counters, and paging counters when present:
+
+```powershell
+python memory_ab.py before-memory.csv after-memory.csv --json comparison.json
+```
+
+The files are compared as independent captures; timestamps are validated and
+used to report each capture's duration, not treated as synchronized events.
+A positive delta means the after-run value is larger. Private commit is not
+pagefile I/O, and the report deliberately does not infer paging without
+paging-specific counters or an ETW/WPR trace. The JSON output is created only
+when the destination does not already exist.

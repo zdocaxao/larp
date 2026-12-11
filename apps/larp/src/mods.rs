@@ -50,20 +50,44 @@ pub fn mfg_loaded() -> bool {
 }
 
 /// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
-/// environment's, or the settings menu's start option) or
-/// `LARP_MFG_UNLOCKER_DLL`.
+/// environment's, or the settings menu's start option),
+/// `LARP_MFG_UNLOCKER_DLL`, or the unlocker itself in larp's folder
+/// ([`mfg_installed`]).
 fn mfg_asked() -> bool {
-    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled()
+    larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some()
+        || larp_hle::mfg::enabled()
+        || mfg_installed().is_some()
+}
+
+/// MFG Unlocker in larp's own folder (`bin\mfg`, `mfg`, or as `winmm.dll`
+/// beside `larp.exe`), known by its version resource
+/// (`fgtools::identify`), when nobody asked for it or against it. It is
+/// then used as if `LARP_MFG_UNLOCKER=1` were set: a `winmm.dll` beside
+/// `larp.exe` is loaded in any case ([`load_winmm`]), and an unlocker
+/// loaded without the Streamline backend refuses DLSS frame generation
+/// (`0xBAD00001`) and holds the menu at 2x. `LARP_MFG_UNLOCKER=0` (or
+/// `false`, `off`, `no`) keeps this out.
+fn mfg_installed() -> Option<PathBuf> {
+    let found = crate::fgtools::found().unlocker.clone();
+    installed_unlocker(
+        found,
+        larp_hle::mfg::explicitly_off(),
+        larp_hle::mfg::enabled() || larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some(),
+    )
+}
+
+/// [`mfg_installed`]'s rule: the unlocker `found` in larp's folder, unless
+/// the user said off (`off`), or asked for an unlocker themselves (`asked`:
+/// the search of [`mfg_candidates`] is theirs then, as before).
+fn installed_unlocker(found: Option<PathBuf>, off: bool, asked: bool) -> Option<PathBuf> {
+    found.filter(|_| !off && !asked)
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
 /// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(explicit) = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL") {
         return vec![explicit];
     }
     let mut dirs = Vec::new();
@@ -185,8 +209,16 @@ pub fn load_mfg() {
     if !mfg_asked() {
         return;
     }
-    let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
-    let searched = mfg_candidates();
+    let explicit_dll = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some();
+    let installed = mfg_installed();
+    if let Some(dll) = &installed {
+        tracing::info!(
+            path = %dll.display(),
+            "MFG Unlocker found in larp's folder: used as with LARP_MFG_UNLOCKER=1 (LARP_MFG_UNLOCKER=0 keeps it out)"
+        );
+    }
+    // Found without being asked for: that file alone, not another install's.
+    let searched = installed.map_or_else(mfg_candidates, |dll| vec![dll]);
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
     let arch = larp_hle::mfg::arch();
@@ -259,6 +291,46 @@ pub fn load_mfg() {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
             eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
+    }
+}
+
+/// OptiScaler beside `larp.exe`, and an unlocker on a card it does not start
+/// on by itself: what `fgtools::plan` says is logged, the Streamline backend
+/// picked where OptiScaler answers for DLSS-G, and the menu's frame
+/// generation status given OptiScaler's sentence. Call after [`load_mfg`]
+/// and before the host device is made. Without OptiScaler and without an
+/// external unlocker nothing is done.
+fn note_fg_tools() {
+    let found = crate::fgtools::found();
+    let unlocker = larp_hle::mfg::external_loaded();
+    if found.optiscaler.is_none() && !unlocker {
+        return;
+    }
+    if let Some((dll, ini)) = &found.optiscaler {
+        tracing::info!(path = %dll.display(), ini = ini.is_some(), "OptiScaler found beside larp.exe (not part of larp; docs/frame-generation.md)");
+    }
+    let backend = std::env::var("LARP_FG_BACKEND").ok().filter(|v| !v.trim().is_empty());
+    let streamline = larp_hle::slfg::find_runtime();
+    let plan = crate::fgtools::plan(
+        found.optiscaler.as_ref().map(|(_, ini)| ini.as_ref()),
+        crate::fgtools::Run {
+            unlocker,
+            arch: larp_hle::mfg::arch(),
+            backend: backend.as_deref(),
+            streamline: streamline.as_ref().map(|_| ()),
+        },
+    );
+    for (level, line) in &plan.lines {
+        match level {
+            crate::fgtools::Level::Info => tracing::info!("{line}"),
+            crate::fgtools::Level::Warn => tracing::warn!("{line}"),
+        }
+    }
+    if plan.streamline {
+        larp_hle::slfg::prefer();
+    }
+    if let Some(note) = plan.note {
+        larp_hle::mfg::set_optiscaler(note);
     }
 }
 
@@ -424,9 +496,17 @@ pub fn load_mods() {
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
+    note_fg_tools();
     load_winmm(host.shown_as());
     load_mods();
     drop(host);
+}
+
+/// Whether `path` lives under the system directory `system`. An empty
+/// `system` (e.g. `GetSystemDirectoryW` failed) is unknown, so nothing
+/// is classified as a system path.
+fn is_system_path(path: &str, system: &str) -> bool {
+    !system.is_empty() && path.to_ascii_lowercase().starts_with(&system.to_ascii_lowercase())
 }
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
@@ -435,7 +515,7 @@ pub fn load_all(host: crate::host_name::Guard) {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if larp_hle::mfg::external_loaded() {
@@ -444,9 +524,7 @@ fn load_winmm(host_name: Option<&str>) {
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if !module.is_null() {
             let mut path = [0u16; 520];
-            // SAFETY: our own buffer and its length.
-            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-            let path = String::from_utf16_lossy(&path[..n as usize]);
+            let path = module_file_name_string(module, &mut path);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
             println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
@@ -478,14 +556,12 @@ fn load_winmm(host_name: Option<&str>) {
         return;
     }
     let mut path = [0u16; 520];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let path = module_file_name_string(module, &mut path);
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
+    let system = String::from_utf16_lossy(&system[..n as usize]);
+    let is_system = is_system_path(&path, &system);
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
@@ -496,7 +572,7 @@ fn load_winmm(host_name: Option<&str>) {
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
     if !is_system && !mfg_asked() {
         tracing::info!(
-            "if this winmm.dll is MFG Unlocker, enable F10 -> Start -> MFG Unlocker (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
+            "if this winmm.dll is MFG Unlocker, enable F10 -> Frames -> MFG Unlocker, under Compatibility mods (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
         );
     }
     if is_system && beside.is_some() {
@@ -507,6 +583,53 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+/// The longest path Windows supports, in UTF-16 units: the cap for buffer growth.
+const MAX_PATH_UNITS: usize = 32_768;
+
+/// The full path of `module` as a `String`, starting with a buffer of `buf.len()` units.
+/// `GetModuleFileNameW` truncates a path that does not fit and returns the buffer size (with
+/// `ERROR_INSUFFICIENT_BUFFER`), so the result would silently be a cut-off path. On that, the
+/// buffer is grown until the whole path fits.
+#[cfg(windows)]
+fn module_file_name_string(module: windows_sys::Win32::Foundation::HMODULE, buf: &mut [u16]) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    module_path_growing(buf, |b| {
+        // SAFETY: our own buffer and its length.
+        unsafe { GetModuleFileNameW(module, b.as_mut_ptr(), b.len() as u32) as usize }
+    })
+}
+
+/// The retry loop behind `module_file_name_string`, with the Win32 call injected as `get`.
+/// `get` fills the slice it is given and returns the units written: less than the slice length
+/// on success, exactly the slice length when the path was truncated, 0 on failure.
+///
+/// A truncated first result is returned only if growing fails (`get` returns 0) or the path is
+/// longer than `MAX_PATH_UNITS`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn module_path_growing(buf: &mut [u16], mut get: impl FnMut(&mut [u16]) -> usize) -> String {
+    let n = get(buf);
+    if n < buf.len() {
+        return String::from_utf16_lossy(&buf[..n]);
+    }
+    // n == buf.len(): the path was cut off at the buffer size, and Windows put a NUL in the
+    // buffer's last unit, which the fallback text must not keep.
+    let truncated = String::from_utf16_lossy(buf).trim_end_matches('\0').to_owned();
+    let mut cap = buf.len();
+    while cap < MAX_PATH_UNITS {
+        cap = (cap.max(1) * 2).min(MAX_PATH_UNITS);
+        let mut big = vec![0u16; cap];
+        let n = get(&mut big);
+        if n == 0 {
+            break;
+        }
+        if n < cap {
+            return String::from_utf16_lossy(&big[..n]);
+        }
+    }
+    truncated
+}
 
 #[cfg(test)]
 mod load_folders_tests {
@@ -759,6 +882,18 @@ mod fg_choice_tests {
         assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
     }
 
+    /// The pack's `winmm.dll` dropped into `bin` with the menu's MFG
+    /// Unlocker option off: loaded by `load_winmm` all the same, and then
+    /// frame generation stood at 2x on the NGX path.
+    #[test]
+    fn an_unlocker_in_larps_folder_is_used_unless_said_off_or_asked_for_otherwise() {
+        let dll = || Some(PathBuf::from("winmm.dll"));
+        assert_eq!(installed_unlocker(dll(), false, false), dll());
+        assert_eq!(installed_unlocker(dll(), true, false), None, "LARP_MFG_UNLOCKER=0");
+        assert_eq!(installed_unlocker(dll(), false, true), None, "asked for: the usual search");
+        assert_eq!(installed_unlocker(None, false, false), None, "a stock folder");
+    }
+
     #[test]
     fn builtin_short_circuit_respects_explicit_dll_and_ampere_turing() {
         use larp_hle::mfg::Arch;
@@ -771,8 +906,25 @@ mod fg_choice_tests {
     }
 
     #[test]
+    fn is_system_path_classifies_the_system_dir_and_rejects_other_paths() {
+        assert!(is_system_path(
+            r"c:\windows\system32\winmm.dll",
+            r"c:\windows\system32"
+        ));
+        assert!(!is_system_path(
+            r"c:\games\larp\bin\winmm.dll",
+            r"c:\windows\system32"
+        ));
+    }
+
+    #[test]
+    fn an_empty_system_directory_classifies_nothing_as_a_system_path() {
+        assert!(!is_system_path(r"c:\games\larp\bin\winmm.dll", ""));
+    }
+
+    #[test]
     fn mfg_candidates_falls_back_to_winmm_beside_exe() {
-        if std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+        if larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some() {
             return;
         }
         let cands = mfg_candidates();
@@ -781,5 +933,117 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod module_file_name_tests {
+    use super::module_file_name_string;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    /// The current module's handle (`GetModuleFileNameW(NULL)`).
+    fn current_module() -> windows_sys::Win32::Foundation::HMODULE {
+        std::ptr::null_mut()
+    }
+
+    /// With the normal 520-unit buffer the helper returns the same full path
+    /// the inline logic used to return: the whole path, no truncation.
+    #[test]
+    fn short_path_output_is_unchanged() {
+        let mut buf = [0u16; 520];
+        let via_helper = module_file_name_string(current_module(), &mut buf);
+        // The old inline logic, for comparison: slice the buffer to n.
+        // SAFETY: our own buffer and its length.
+        let n = unsafe { GetModuleFileNameW(current_module(), buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(n > 0 && (n as usize) < buf.len(), "test exe path must fit in 520 units");
+        let inline = String::from_utf16_lossy(&buf[..n as usize]);
+        assert_eq!(via_helper, inline);
+        assert!(!via_helper.is_empty());
+    }
+
+    /// A buffer too small for the path makes `GetModuleFileNameW` truncate and
+    /// return the buffer size; the helper must still return the complete path.
+    #[test]
+    fn small_buffer_returns_the_full_path_without_truncation() {
+        let mut small = [0u16; 8];
+        let via_helper = module_file_name_string(current_module(), &mut small);
+        // The complete path, from a buffer big enough to hold it.
+        let mut big = [0u16; 1024];
+        // SAFETY: our own buffer and its length.
+        let required = unsafe { GetModuleFileNameW(current_module(), big.as_mut_ptr(), big.len() as u32) };
+        assert!(required > 8, "test exe path must exceed the 8-unit buffer");
+        let full = String::from_utf16_lossy(&big[..required as usize]);
+        assert_eq!(via_helper, full);
+        assert_eq!(via_helper.encode_utf16().count(), required as usize);
+    }
+}
+
+#[cfg(test)]
+mod module_path_growing_tests {
+    use super::{MAX_PATH_UNITS, module_path_growing};
+
+    /// A fake `GetModuleFileNameW` for a path of `len` units: it needs `len + 1` units (the
+    /// NUL). When the buffer is smaller it truncates, NUL-terminates in the last unit and
+    /// returns the buffer size, like the real call. Records every buffer size it is called with.
+    fn fake(len: usize, sizes: &mut Vec<usize>) -> impl FnMut(&mut [u16]) -> usize + '_ {
+        move |buf| {
+            sizes.push(buf.len());
+            let n = len.min(buf.len());
+            buf[..n].fill(u16::from(b'a'));
+            if len + 1 > buf.len() {
+                buf[buf.len() - 1] = 0;
+                buf.len()
+            } else {
+                len
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_fits_is_returned_after_one_call() {
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(519, &mut sizes));
+        assert_eq!(path.len(), 519);
+        assert_eq!(sizes, [520]);
+    }
+
+    #[test]
+    fn a_truncated_path_grows_the_buffer_and_returns_the_whole_path() {
+        // 520 units is the first call's buffer: it truncates and returns 520 (== nSize).
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(520, &mut sizes));
+        assert_eq!(path.len(), 520);
+        assert_eq!(sizes, [520, 1040]);
+
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(3000, &mut sizes));
+        assert_eq!(path.len(), 3000);
+        assert_eq!(sizes, [520, 1040, 2080, 4160]);
+    }
+
+    #[test]
+    fn growth_stops_at_the_longest_windows_path_and_keeps_the_truncated_text() {
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(40_000, &mut sizes));
+        assert_eq!(path.len(), 519, "falls back to the first, truncated result");
+        assert!(!path.contains('\0'), "without the NUL Windows wrote in the last unit");
+        assert_eq!(*sizes.last().unwrap(), MAX_PATH_UNITS);
+        assert!(sizes.iter().all(|&n| n <= MAX_PATH_UNITS));
+    }
+
+    #[test]
+    fn a_failed_retry_keeps_the_truncated_text() {
+        let mut calls = 0;
+        let mut buf = [b'x' as u16; 4];
+        let path = module_path_growing(&mut buf, |b| {
+            calls += 1;
+            if calls == 1 { b.len() } else { 0 }
+        });
+        assert_eq!(path, "xxxx");
+        assert_eq!(calls, 2);
     }
 }

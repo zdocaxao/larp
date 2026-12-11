@@ -2801,12 +2801,12 @@ fn pass_looks(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Ho
                 HEAP_NAMING[3].fetch_add(changes.len() as u64, Ordering::Relaxed);
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    if heap_merge_now() {
+                    // The watches that meet each change, found from it in
+                    // the order where a walk of them all costs more.
+                    let jumped = watches_jumping(&changes, &picks.watch_order, &picks.long_watches);
+                    if jumped.is_some() || heap_merge_now() {
                         let from = slots.len();
                         let mut met = 0u64;
-                        // The watches that meet each change, found from it
-                        // in the order where a walk of them all costs more.
-                        let jumped = watches_jumping(&changes, &picks.watch_order, &picks.long_watches);
                         let mut name = |watch: (u64, u64)| {
                             if let Some(at) = picks.by_watch.get(&watch) {
                                 met += 1;

@@ -3615,6 +3615,58 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 32;
 
+/// Since the last report line: title closes, nanoseconds of the layer's
+/// recording at them, those whose host `Close` was left for later
+/// (`LARP_CLOSE_LATE`), nanoseconds of host closes at the title's close,
+/// host closes done later and their nanoseconds.
+static CLOSE_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Since the last report line: title resets, nanoseconds clearing the last
+/// recording, nanoseconds opening the host list again.
+static RESET_PARTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `LARP_CLOSE_LATE=1|ab`: a title list's host `Close` left for its first
+/// submission ([`HostList::close_as`]); `ab`, by turns, a report line each.
+pub(crate) fn close_late_now() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_CLOSE_LATE").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok(v) if v.eq_ignore_ascii_case("ab") => 2,
+            _ => 0,
+        };
+        crate::threadcpu::on_line_ended(list_parts_line);
+        if mode != 0 {
+            tracing::info!(ab = mode == 2, "command lists: LARP_CLOSE_LATE, the host Close of a title list at its first submission");
+        }
+        mode
+    }) {
+        1 => true,
+        2 => CLOSE_LATE_ON.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+static CLOSE_LATE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn list_parts_line() {
+    let [closes, recorded, late, closed_ns, later, later_ns] = CLOSE_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [resets, cleared, opened] = RESET_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let us = |ns: u64, n: u64| ns as f64 / 1e3 / n.max(1) as f64;
+    let on = close_late_now();
+    tracing::info!(
+        "command lists for the line above: host closes {} (LARP_CLOSE_LATE); {closes} title closes, {:.1} us each recording the layer's end, {:.1} us closing ({late} left for later); {later} closed later, {:.1} us each; {resets} resets, {:.1} us each clearing, {:.1} us opening",
+        if on { "at the submission" } else { "at the title's close" },
+        us(recorded, closes),
+        us(closed_ns, closes.saturating_sub(late)),
+        us(later_ns, later),
+        us(cleared, resets),
+        us(opened, resets),
+    );
+    if std::env::var("LARP_CLOSE_LATE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("ab")) {
+        CLOSE_LATE_ON.fetch_xor(true, Ordering::Relaxed);
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -3664,6 +3716,10 @@ pub(crate) struct HostList {
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
     dirty: std::sync::atomic::AtomicBool,
+    /// The title closed the list and its host list's own `Close` waits for
+    /// its first submission, reopening or giving back
+    /// ([`HostList::close_now`], `LARP_CLOSE_LATE`).
+    close_late: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -8246,6 +8302,7 @@ impl Host {
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                close_late: std::sync::atomic::AtomicBool::new(false),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -11366,6 +11423,11 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        // The host lists' own closes the title's left for now
+        // (`LARP_CLOSE_LATE`).
+        for list in runs {
+            list.close_now();
+        }
         // The heap pass of the lists' frame, where its own thread runs it
         // (`crate::draw::heap_pass_ready`): done, and its spans refreshed.
         crate::draw::heap_pass_ready(runs);
@@ -12409,6 +12471,16 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.close_as(false);
+    }
+
+    /// [`HostList::close`], the title's: with `late`, the host list's own
+    /// `Close` (the driver's work, some microseconds on the thread that
+    /// records) is left for the list's first submission, reopening or
+    /// giving back ([`HostList::close_now`]); all the layer records at the
+    /// close is recorded now.
+    pub(crate) fn close_as(&self, late: bool) {
+        let began = std::time::Instant::now();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12432,12 +12504,38 @@ impl HostList {
             }
         }
         // SAFETY: our list.
+        let recorded = began.elapsed().as_nanos() as u64;
+        CLOSE_PARTS[0].fetch_add(1, Ordering::Relaxed);
+        CLOSE_PARTS[1].fetch_add(recorded, Ordering::Relaxed);
+        if late {
+            self.close_late.store(true, Ordering::Release);
+            CLOSE_PARTS[2].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let closing = std::time::Instant::now();
+        self.close_host();
+        CLOSE_PARTS[3].fetch_add(closing.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn close_host(&self) {
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
         self.closed_side(LEASE_LIST);
+    }
+
+    /// The host list's own `Close`, where the title's close left it for
+    /// later ([`HostList::close_as`]): before its submission, its reopening
+    /// and its giving back.
+    pub(crate) fn close_now(&self) {
+        if self.close_late.load(Ordering::Acquire) && self.close_late.swap(false, Ordering::AcqRel) {
+            let closing = std::time::Instant::now();
+            self.close_host();
+            CLOSE_PARTS[4].fetch_add(1, Ordering::Relaxed);
+            CLOSE_PARTS[5].fetch_add(closing.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -12448,10 +12546,16 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        self.close_now();
+        let clearing = std::time::Instant::now();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
+        let opening = std::time::Instant::now();
+        RESET_PARTS[0].fetch_add(1, Ordering::Relaxed);
+        RESET_PARTS[1].fetch_add((opening - clearing).as_nanos() as u64, Ordering::Relaxed);
         self.open();
+        RESET_PARTS[2].fetch_add(opening.elapsed().as_nanos() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -12460,6 +12564,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.close_now();
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -12471,6 +12576,7 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        self.close_now();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -20060,6 +20166,7 @@ pub(crate) mod pix_test_support {
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
+            close_late: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),

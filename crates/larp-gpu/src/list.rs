@@ -965,7 +965,9 @@ extern "system" fn close(this: This) -> HRESULT {
     crate::causal::at(crate::causal::Point::Close);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.close();
+        // SAFETY: `this` is one of our lists.
+        let direct = unsafe { (*this.cast::<List>()).kind } == 0;
+        host.close_as(direct && crate::host::close_late_now());
     }
     S_OK
 }

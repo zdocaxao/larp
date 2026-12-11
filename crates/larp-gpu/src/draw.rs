@@ -2374,6 +2374,18 @@ static LOOK_PARTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 fn heap_pass_line() {
     let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let [mirror_ns, copy_ns, no_view, viewed, slow_ns] = LOOK_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::descriptor::host::MAKE_TIMED.store(true, Ordering::Relaxed);
+    let [lock_ns, make_ns, makes, all_ns, unchanged, slow, slow_lock_ns, slow_ns_all] =
+        crate::descriptor::host::MAKE_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let ms = |ns: u64| ns as f64 / 1e6;
+    tracing::info!(
+        "draws' makings of host slots since the line above (all threads): {:.1} ms in all, {:.1} ms waiting for the slots' locks, {:.1} ms in {makes} makings of views; {unchanged} slots unchanged; {slow} over 20 us: {:.1} ms, {:.1} ms of it waiting for the lock",
+        ms(all_ns),
+        ms(lock_ns),
+        ms(make_ns),
+        ms(slow_ns_all),
+        ms(slow_lock_ns),
+    );
     let looked = (no_view + viewed).max(1);
     tracing::info!(
         "heap pass looks on one thread: {:.2} us a slot making its host view ({:.0}% of that in makings over 20 us), {:.2} us finding its copy; {} of {} slots with a view",

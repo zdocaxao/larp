@@ -1707,8 +1707,11 @@ impl HostHeap {
             return None;
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
+        let timed = for_draw && MAKE_TIMED.load(std::sync::atomic::Ordering::Relaxed);
+        let began = timed.then(std::time::Instant::now);
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _timing = began.map(MakeTiming::new);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -1835,6 +1838,9 @@ impl HostHeap {
             return None;
         };
         if !again && prev_made == key {
+            if timed {
+                MAKE_PARTS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
             if !for_draw {
@@ -1963,7 +1969,13 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                let made_at = timed.then(std::time::Instant::now);
+                let made = make(&view, self.cpu(index));
+                if let Some(at) = made_at {
+                    MAKE_PARTS[1].fetch_add(at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    MAKE_PARTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                made
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -2307,6 +2319,45 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(crate::shadow::Found, u64, u64
 /// found by: the whole buffer, or the range the view reads.
 pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64, u64), (u64, u64))> {
     buffer_copy_watched(view)?.0
+}
+
+/// Whether draws' makings of host slots are timed ([`MAKE_PARTS`]): set by
+/// the heap pass's report (`LARP_THREAD_CPU`).
+pub(crate) static MAKE_TIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last report line, of draws' makings of host slots
+/// ([`HostHeap::mirror`] for a draw): nanoseconds waiting for the slot's
+/// lock, in `make` (the host view and what it needs made), makings that
+/// reached `make`, nanoseconds in all, slots unchanged (the record made
+/// already), makings over 20 us, and their nanoseconds waiting for the lock
+/// and in all.
+pub(crate) static MAKE_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Times one draw's making from before its lock to its end.
+struct MakeTiming {
+    began: std::time::Instant,
+    locked: u64,
+}
+
+impl MakeTiming {
+    fn new(began: std::time::Instant) -> Self {
+        let locked = began.elapsed().as_nanos() as u64;
+        MAKE_PARTS[0].fetch_add(locked, std::sync::atomic::Ordering::Relaxed);
+        Self { began, locked }
+    }
+}
+
+impl Drop for MakeTiming {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let all = self.began.elapsed().as_nanos() as u64;
+        MAKE_PARTS[3].fetch_add(all, Relaxed);
+        if all > 20_000 {
+            MAKE_PARTS[5].fetch_add(1, Relaxed);
+            MAKE_PARTS[6].fetch_add(self.locked, Relaxed);
+            MAKE_PARTS[7].fetch_add(all, Relaxed);
+        }
+    }
 }
 
 /// The host copy as [`buffer_copy_by`] gives it, if the view's memory has

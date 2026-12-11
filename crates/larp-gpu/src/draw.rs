@@ -552,7 +552,7 @@ pub(crate) struct State {
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
-    input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    input_copies: Vec<(bool, Held, u64, u64)>,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -634,6 +634,29 @@ const MEMO_SLOTS: usize = 64;
 /// memory outside buffers from being let go once its list has run
 /// (`crate::shadow::let_go_idle` lets one go only when nothing else holds
 /// it).
+/// A copy a draw found ([`Memo::find`]): the fed heap's, which lives for
+/// the run, by reference, with no count taken; any other, counted. Every
+/// recording thread finds the fed heap's copy for most of its draws' vertex
+/// streams and root views, and a count taken and given back on the one
+/// copy at each was a write to one line from all of them.
+#[derive(Clone)]
+enum Held {
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+    Own(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for Held {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Held::Fed(s) => s,
+            Held::Own(s) => s,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
@@ -655,7 +678,7 @@ impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<Held> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -680,7 +703,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(Held::Fed(fed));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -715,7 +738,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(Held::Own(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -732,7 +755,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(Held::Own)
     }
 }
 
@@ -1820,14 +1843,14 @@ fn table_constants(
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
         && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && let Some(at) = on_card(&*shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(&*shadow, 3)
     {
         return Some(at);
     }
@@ -3144,6 +3167,43 @@ fn slots_of_entries_walk_finds_what_searches_find() {
 /// later.
 static TABLE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// [`TABLE_COUNTS`] of this thread not yet added in: added together every
+/// [`TABLE_TOGETHER`] counts, so a bind's counts touch no line the other
+/// recording threads write.
+struct TableLocal {
+    counts: [std::cell::Cell<u64>; 6],
+    adds: std::cell::Cell<u32>,
+}
+
+const TABLE_TOGETHER: u32 = 512;
+
+thread_local! {
+    static TABLE_LOCAL: TableLocal = const {
+        TableLocal { counts: [const { std::cell::Cell::new(0) }; 6], adds: std::cell::Cell::new(0) }
+    };
+}
+
+/// Adds `n` to row `i` of [`TABLE_COUNTS`], by this thread's batch.
+#[inline]
+fn table_count(i: usize, n: u64) {
+    TABLE_LOCAL.with(|l| {
+        let c = &l.counts[i];
+        c.set(c.get() + n);
+        let adds = l.adds.get() + 1;
+        if adds < TABLE_TOGETHER {
+            l.adds.set(adds);
+            return;
+        }
+        l.adds.set(0);
+        for (total, c) in TABLE_COUNTS.iter().zip(&l.counts) {
+            let v = c.replace(0);
+            if v != 0 {
+                total.fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
 /// `LARP_TABLE_LAZY=1|ab`: a list's entries the binding stage does not
 /// read are left for the first bind whose stage reads them ([`UNFILLED`]);
 /// `ab`, by turns, a report line each.
@@ -3194,6 +3254,17 @@ thread_local! {
     static BIND_THREAD_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
+/// One bind in this many, on each thread, is timed ([`BindLaps`]): the
+/// clock's reads and the shared counts cost the binds they measured.
+const BIND_SAMPLE: u32 = 16;
+
+thread_local! {
+    /// Binds on this thread, for [`BIND_SAMPLE`].
+    static BIND_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether the bind under way on this thread is timed.
+    static BIND_TIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The laps of one bind ([`BIND_PARTS`]); nothing when not timed.
 struct BindLaps {
     began: Option<std::time::Instant>,
@@ -3202,7 +3273,14 @@ struct BindLaps {
 
 impl BindLaps {
     fn new() -> Self {
-        let now = crate::descriptor::host::MAKE_TIMED.load(Ordering::Relaxed).then(std::time::Instant::now);
+        let timed = crate::descriptor::host::MAKE_TIMED.load(Ordering::Relaxed)
+            && BIND_TICK.with(|t| {
+                let n = t.get().wrapping_add(1);
+                t.set(n);
+                n % BIND_SAMPLE == 0
+            });
+        BIND_TIMED.set(timed);
+        let now = timed.then(std::time::Instant::now);
         Self { began: now, at: now }
     }
 
@@ -3242,8 +3320,12 @@ impl BindLaps {
 
 fn bind_line() {
     let [stands, stand_ns, fresh, fresh_read, left, taken_later] = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    // Tables stood up and binds are counted at the timed binds, one in
+    // BIND_SAMPLE: said as estimates of all; their times are of those.
+    let sample = u64::from(BIND_SAMPLE);
+    let stands_all = stands * sample;
     tracing::info!(
-        "tables at binds since the line above: {stands} stood up, {:.2} us each; {fresh} entries taken afresh by builds, {fresh_read} of them read by the binding stage; {left} left for later, {taken_later} taken later",
+        "tables at binds since the line above: {stands_all} stood up, {:.2} us each; {fresh} entries taken afresh by builds, {fresh_read} of them read by the binding stage; {left} left for later, {taken_later} taken later",
         stand_ns as f64 / 1e3 / stands.max(1) as f64,
     );
     let parts = BIND_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -3260,14 +3342,14 @@ fn bind_line() {
         .collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.1));
     tracing::info!(
-        "binds since the line above: {} at {:.2} us each ({}, in us); by thread: {}",
-        parts[6],
+        "binds since the line above: {} at {:.2} us each ({}, in us; one in {sample} timed); by thread: {}",
+        parts[6] * sample,
         parts[7] as f64 / 1e3 / binds as f64,
         each.join(", "),
         threads
             .iter()
             .take(10)
-            .map(|(n, ns, id)| format!("#{id} {n} binds {:.1} ms", *ns as f64 / 1e6))
+            .map(|(n, ns, id)| format!("#{id} {} binds {:.1} ms", n * sample, (*ns * sample) as f64 / 1e6))
             .collect::<Vec<_>>()
             .join(", "),
     );
@@ -3521,7 +3603,7 @@ fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<Held>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -6850,11 +6932,11 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, every: table_plan.every_slot };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let standing = crate::descriptor::host::MAKE_TIMED.load(Ordering::Relaxed).then(std::time::Instant::now);
+            let standing = BIND_TIMED.get().then(std::time::Instant::now);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             if let Some(began) = standing {
-                TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-                TABLE_COUNTS[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                table_count(0, 1);
+                table_count(1, began.elapsed().as_nanos() as u64);
             }
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
@@ -7218,8 +7300,8 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-                TABLE_COUNTS[3].fetch_add(u64::from(reads.has(k)), Ordering::Relaxed);
+                table_count(2, 1);
+                table_count(3, u64::from(reads.has(k)));
                 let bytes = title(k).and_then(|_| bytes_word(list, host, handle(k)));
                 if lazy && bytes.is_none() && title(k).is_some() && !reads.has(k) {
                     // Left for the first bind whose stage reads it.
@@ -7229,7 +7311,7 @@ impl State {
                     built.at[k as usize] = i as u16 + 1;
                     built.records[i] = None;
                     built.entries[i] = e & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT) | UNFILLED | OWED;
-                    TABLE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+                    table_count(4, 1);
                     continue;
                 }
                 let entry = match bytes {
@@ -7366,7 +7448,7 @@ impl State {
                     built.owed -= 1;
                     built.owing[k as usize / 64] &= !(1 << (k % 64));
                 }
-                TABLE_COUNTS[5].fetch_add(1, Ordering::Relaxed);
+                table_count(5, 1);
                 return;
             }
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {

@@ -2703,11 +2703,17 @@ fn pass_looks(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Ho
                     let changes = joined(changes);
                     if heap_merge_now() {
                         let from = slots.len();
+                        let mut met = 0u64;
                         for watch in watches_meeting(&changes, &picks.watch_order) {
                             if let Some(at) = picks.by_watch.get(&watch) {
+                                met += 1;
                                 slots.extend(at.iter().copied());
                             }
                         }
+                        HEAP_NAMING[4].fetch_add(picks.watch_order.len() as u64, Ordering::Relaxed);
+                        HEAP_NAMING[5].fetch_add(met, Ordering::Relaxed);
+                        HEAP_NAMING[6].fetch_add((slots.len() - from) as u64, Ordering::Relaxed);
+                        HEAP_NAMING[7].fetch_add(changes.len() as u64, Ordering::Relaxed);
                         // Every 32nd pass: the same slots as a search for each.
                         if picks.passes % 32 == 0 {
                             let mut walked = slots[from..].to_vec();
@@ -2941,7 +2947,9 @@ static HEAP_BEFORE_PARTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Since the last report line, of the heap pass's naming of its slots:
 /// nanoseconds naming those of released entries, the entries, nanoseconds
 /// naming those whose copies changed, the changes.
-static HEAP_NAMING: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Then the watches kept, those met, the slots they named (twins too),
+/// and the changes once joined.
+static HEAP_NAMING: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// The slots `by_entry` holds for any of `entries`, onto `slots` (in no
 /// order, maybe twice: the pass sorts them and drops the twins): a search
@@ -3028,13 +3036,19 @@ fn heap_pass_line() {
     let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let [b_lock, b_changes, b_named, b_sorted, b_all, spans_n, spans_refreshed] =
         HEAP_BEFORE_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let [entries_ns, entries_n, changes_ns, changes_n] = HEAP_NAMING.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [entries_ns, entries_n, changes_ns, changes_n, watches, met, named, joined_n] =
+        HEAP_NAMING.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let each = |n: u64| n as f64 / passes.max(1) as f64;
     tracing::info!(
-        "heap pass naming its slots, each: {:.2} ms for {:.0} released entries, {:.2} ms for {:.0} changes of copies",
-        entries_ns as f64 / 1e6 / passes.max(1) as f64,
-        entries_n as f64 / passes.max(1) as f64,
-        changes_ns as f64 / 1e6 / passes.max(1) as f64,
-        changes_n as f64 / passes.max(1) as f64,
+        "heap pass naming its slots, each: {:.2} ms for {:.0} released entries, {:.2} ms for {:.0} changes of copies ({:.0} joined; of {:.0} watches {:.0} met, naming {:.0} slots)",
+        each(entries_ns) / 1e6,
+        each(entries_n),
+        each(changes_ns) / 1e6,
+        each(changes_n),
+        each(joined_n),
+        each(watches),
+        each(met),
+        each(named),
     );
     let mut threads = std::mem::take(&mut *PASS_THREADS.lock().unwrap_or_else(|e| e.into_inner()));
     threads.sort_by_key(|t| std::cmp::Reverse(t.1));

@@ -3345,6 +3345,64 @@ impl Drop for EntryLap {
     }
 }
 
+/// At the timed binds, since the last report line, by row: builds of a
+/// table's list; nanoseconds in a build before its entries, in its entries
+/// (and of those in [`bytes_word`]), after them (and of those in the list's
+/// put); in the owed work of a stand; in a stage's lists before its tables,
+/// before each table's stand, after it, after the tables; stages' lists,
+/// tables, stands that did owed work. ([`PART_LOCAL`]'s batches.)
+static PART_NS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+struct Local16 {
+    counts: [std::cell::Cell<u64>; 16],
+    adds: std::cell::Cell<u32>,
+}
+
+thread_local! {
+    static PART_LOCAL: Local16 = const {
+        Local16 { counts: [const { std::cell::Cell::new(0) }; 16], adds: std::cell::Cell::new(0) }
+    };
+}
+
+#[inline]
+fn part_add(i: usize, n: u64) {
+    PART_LOCAL.with(|l| {
+        let c = &l.counts[i];
+        c.set(c.get() + n);
+        let adds = l.adds.get() + 1;
+        if adds < 64 {
+            l.adds.set(adds);
+            return;
+        }
+        l.adds.set(0);
+        for (total, c) in PART_NS.iter().zip(&l.counts) {
+            let v = c.replace(0);
+            if v != 0 {
+                total.fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// Adds the time since `at` to row `row` of [`PART_NS`] and moves `at` to
+/// now, when timed.
+#[inline]
+fn part_lap(row: usize, at: &mut Option<std::time::Instant>) {
+    if let Some(t) = at {
+        let now = std::time::Instant::now();
+        part_add(row, (now - *t).as_nanos() as u64);
+        *t = now;
+    }
+}
+
+/// Moves `at` to now, when timed.
+#[inline]
+fn part_reset(at: &mut Option<std::time::Instant>) {
+    if at.is_some() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
 /// The laps of one bind ([`BIND_PARTS`]); nothing when not timed.
 struct BindLaps {
     began: Option<std::time::Instant>,
@@ -3443,6 +3501,25 @@ fn bind_line() {
         us(take_ns, n.saturating_sub(quick)),
         us(ready_ns, n.saturating_sub(quick)),
         us(owed_ns, owed),
+    );
+    let q = PART_NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let per = |ns: u64| ns as f64 / 1e3 / binds as f64;
+    tracing::info!(
+        "table parts at the timed binds since the line above, us a bind: a stage's lists {:.2} before its tables, {:.2} before the tables' stands, {:.2} after them, {:.2} after the tables ({} stages, {} tables); builds {:.2} a bind: {:.2} before their entries, {:.2} in them ({:.2} of it naming bytes' places), {:.2} after them ({:.2} of it the put); owed work {:.2} ({} stands)",
+        per(q[7]),
+        per(q[8]),
+        per(q[9]),
+        per(q[10]),
+        q[11],
+        q[12],
+        q[0] as f64 / binds as f64,
+        per(q[1]),
+        per(q[2]),
+        per(q[3]),
+        per(q[4]),
+        per(q[5]),
+        per(q[6]),
+        q[13],
     );
 }
 
@@ -6935,6 +7012,10 @@ impl State {
             once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             return None;
         };
+        let mut st = BIND_TIMED.get().then(std::time::Instant::now);
+        if st.is_some() {
+            part_add(11, 1);
+        }
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
@@ -6961,6 +7042,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        part_lap(7, &mut st);
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -7023,8 +7105,13 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, every: table_plan.every_slot };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            part_lap(8, &mut st);
+            if st.is_some() {
+                part_add(12, 1);
+            }
             let standing = BIND_TIMED.get().then(std::time::Instant::now);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            part_reset(&mut st);
             if let Some(began) = standing {
                 table_count(0, 1);
                 table_count(1, began.elapsed().as_nanos() as u64);
@@ -7117,7 +7204,9 @@ impl State {
                     }
                 }
             }
+            part_lap(9, &mut st);
         }
+        part_reset(&mut st);
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
@@ -7190,6 +7279,7 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
+        part_lap(10, &mut st);
         Some(host.gpu_handle(view))
     }
 
@@ -7237,7 +7327,11 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         let lazy = !reads.every && !table_cache_on() && table_lazy_now();
+        let mut pt = BIND_TIMED.get().then(std::time::Instant::now);
         if !stands {
+            if pt.is_some() {
+                part_add(0, 1);
+            }
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -7348,6 +7442,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            part_lap(1, &mut pt);
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -7393,7 +7488,11 @@ impl State {
                 }
                 table_count(2, 1);
                 table_count(3, u64::from(reads.has(k)));
+                let naming = pt.map(|_| std::time::Instant::now());
                 let bytes = title(k).and_then(|_| bytes_word(list, host, handle(k)));
+                if let Some(began) = naming {
+                    part_add(3, began.elapsed().as_nanos() as u64);
+                }
                 if lazy && bytes.is_none() && title(k).is_some() && !reads.has(k) {
                     // Left for the first bind whose stage reads it.
                     let null = host.title_null();
@@ -7420,9 +7519,14 @@ impl State {
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
             }
+            part_lap(2, &mut pt);
             built.owe();
             if changed {
+                let putting = pt.map(|_| std::time::Instant::now());
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                if let Some(began) = putting {
+                    part_add(5, began.elapsed().as_nanos() as u64);
+                }
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -7433,6 +7537,7 @@ impl State {
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
+            part_lap(4, &mut pt);
             if !from_before {
                 return Some(());
             }
@@ -7516,6 +7621,7 @@ impl State {
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
+        part_reset(&mut pt);
         let mut worked = 0;
         let mut filled = false;
         let mut unmade = false;
@@ -7587,6 +7693,10 @@ impl State {
             (built.chunk, built.offset) = place;
         }
         built.found.clear();
+        if pt.is_some() {
+            part_lap(6, &mut pt);
+            part_add(13, 1);
+        }
         if !stands {
             // (A list just built: not a bind of a standing list.)
         } else if worked == 0 {

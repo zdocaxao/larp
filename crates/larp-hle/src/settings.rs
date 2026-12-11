@@ -814,44 +814,61 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     }
 }
 
-/// `LARP_SETTING_AB=<key>=<a>,<b>`: an option that takes effect at once
-/// given `a` and `b` by turns, one report line each, as the menu changes it
-/// (nothing written to the settings file), to measure what it costs in one
-/// run against the same scenes. The option, its index and the two picks.
-fn ab_plan() -> Option<&'static (String, usize, Pick, Pick)> {
-    static PLAN: std::sync::OnceLock<Option<(String, usize, Pick, Pick)>> = std::sync::OnceLock::new();
-    PLAN.get_or_init(|| {
-        let text = std::env::var("LARP_SETTING_AB").ok()?;
-        let (key, values) = text.trim().split_once('=')?;
-        let (a, b) = values.split_once(',')?;
-        let (i, def) = SETTINGS.iter().enumerate().find(|(_, d)| d.key == key.trim())?;
-        if def.when != When::Now || !def.target.in_block() {
-            println!("settings       LARP_SETTING_AB: {key} does not take effect at once in the title's block; not measured");
-            return None;
+/// `LARP_SETTING_AB=<key>=<a>,<b>[;<key>=<a>,<b>...]`: options that take
+/// effect at once given `a` and `b` by turns, together, one report line
+/// each, as the menu changes them (nothing written to the settings file),
+/// to measure what they cost in one run against the same scenes. Each
+/// option, its index and the two picks.
+fn ab_plan() -> Option<&'static [(String, usize, Pick, Pick)]> {
+    static PLAN: std::sync::OnceLock<Vec<(String, usize, Pick, Pick)>> = std::sync::OnceLock::new();
+    let plan = PLAN.get_or_init(|| {
+        let Ok(text) = std::env::var("LARP_SETTING_AB") else {
+            return Vec::new();
+        };
+        let mut plan = Vec::new();
+        for item in text.split(';').map(str::trim).filter(|t| !t.is_empty()) {
+            let Some((key, values)) = item.split_once('=') else { continue };
+            let Some((a, b)) = values.split_once(',') else { continue };
+            let Some((i, def)) = SETTINGS.iter().enumerate().find(|(_, d)| d.key == key.trim()) else {
+                println!("settings       LARP_SETTING_AB: no option {key}; not measured");
+                continue;
+            };
+            if def.when != When::Now || !def.target.in_block() {
+                println!("settings       LARP_SETTING_AB: {key} does not take effect at once in the title's block; not measured");
+                continue;
+            }
+            let (Some(pa), Some(pb)) = (parse(def, a.trim()), parse(def, b.trim())) else {
+                println!("settings       LARP_SETTING_AB: {key} has no value {a} or {b}; not measured");
+                continue;
+            };
+            println!("settings       LARP_SETTING_AB: {key} by turns, {} and {}, one report line each", a.trim(), b.trim());
+            plan.push((def.key.to_owned(), i, pa, pb));
         }
-        let (a, b) = (parse(def, a.trim())?, parse(def, b.trim())?);
-        println!("settings       LARP_SETTING_AB: {key} by turns, {} and {}, one report line each", values.split_once(',')?.0, values.split_once(',')?.1);
-        Some((def.key.to_owned(), i, a, b))
-    })
-    .as_ref()
+        plan
+    });
+    (!plan.is_empty()).then_some(&plan[..])
 }
 
-/// At a report line, with `LARP_SETTING_AB`: says which value the option had
-/// for the line above and queues the other.
+/// At a report line, with `LARP_SETTING_AB`: says which values the options
+/// had for the line above and queues the others.
 fn ab_line() {
     static ON_B: AtomicBool = AtomicBool::new(false);
-    let Some((key, i, a, b)) = ab_plan() else { return };
+    let Some(plan) = ab_plan() else { return };
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
-    let Some(o) = s.opts.iter_mut().find(|o| o.def.key == SETTINGS[*i].key) else { return };
-    if o.queued.is_some() {
-        // The last change not yet given to the title: this line had neither.
+    if plan.iter().any(|(_, i, ..)| s.opts.iter().any(|o| o.def.key == SETTINGS[*i].key && o.queued.is_some())) {
+        // A change not yet given to the title: this line had neither.
         return;
     }
     let was_b = ON_B.fetch_xor(true, Ordering::Relaxed);
-    let text = |p: Pick| p.map_or("default", |i| o.def.choices[i].text);
-    tracing::info!("settings: {key} was {} for the line above (LARP_SETTING_AB)", text(o.running));
-    o.queued = Some(if was_b { *a } else { *b });
+    let mut had = Vec::with_capacity(plan.len());
+    for (key, i, a, b) in plan {
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.key == SETTINGS[*i].key) else { continue };
+        let running = o.running.map_or("default", |c| o.def.choices[c].text);
+        had.push(format!("{key} was {running}"));
+        o.queued = Some(if was_b { *a } else { *b });
+    }
+    tracing::info!("settings: {} for the line above (LARP_SETTING_AB)", had.join(", "));
     QUEUED.store(true, Ordering::Release);
 }
 

@@ -3265,6 +3265,86 @@ thread_local! {
     static BIND_TIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// At the timed binds ([`BIND_SAMPLE`]), since the last report line: list
+/// entries taken (`State::list_entry`) and their nanoseconds; those named
+/// by the list already and theirs; nanoseconds in the staged views' take
+/// and in making memory readable; owed entries' reads at standing lists
+/// (`State::read_entry`) and their nanoseconds. Added by thread batches
+/// ([`table_count`]'s way).
+static ENTRY_PARTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+thread_local! {
+    static ENTRY_LOCAL: TableLocal8 = const {
+        TableLocal8 { counts: [const { std::cell::Cell::new(0) }; 8], adds: std::cell::Cell::new(0) }
+    };
+}
+
+struct TableLocal8 {
+    counts: [std::cell::Cell<u64>; 8],
+    adds: std::cell::Cell<u32>,
+}
+
+#[inline]
+fn entry_count(i: usize, n: u64) {
+    ENTRY_LOCAL.with(|l| {
+        let c = &l.counts[i];
+        c.set(c.get() + n);
+        let adds = l.adds.get() + 1;
+        if adds < 64 {
+            l.adds.set(adds);
+            return;
+        }
+        l.adds.set(0);
+        for (total, c) in ENTRY_PARTS.iter().zip(&l.counts) {
+            let v = c.replace(0);
+            if v != 0 {
+                total.fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// A timed list entry ([`ENTRY_PARTS`]): its time added when it ends, under
+/// the named-already row if `quick`.
+struct EntryLap {
+    began: Option<std::time::Instant>,
+    quick: bool,
+}
+
+impl EntryLap {
+    #[inline]
+    fn new() -> Self {
+        Self { began: BIND_TIMED.get().then(std::time::Instant::now), quick: false }
+    }
+
+    /// Times `f` into row `row` when this entry is timed.
+    #[inline]
+    fn part<R>(&self, row: usize, f: impl FnOnce() -> R) -> R {
+        if self.began.is_none() {
+            return f();
+        }
+        let at = std::time::Instant::now();
+        let r = f();
+        entry_count(row, at.elapsed().as_nanos() as u64);
+        r
+    }
+}
+
+impl Drop for EntryLap {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(began) = self.began {
+            let ns = began.elapsed().as_nanos() as u64;
+            entry_count(0, 1);
+            entry_count(1, ns);
+            if self.quick {
+                entry_count(2, 1);
+                entry_count(3, ns);
+            }
+        }
+    }
+}
+
 /// The laps of one bind ([`BIND_PARTS`]); nothing when not timed.
 struct BindLaps {
     began: Option<std::time::Instant>,
@@ -3352,6 +3432,17 @@ fn bind_line() {
             .map(|(n, ns, id)| format!("#{id} {} binds {:.1} ms", n * sample, (*ns * sample) as f64 / 1e6))
             .collect::<Vec<_>>()
             .join(", "),
+    );
+    let [n, ns, quick, quick_ns, take_ns, ready_ns, owed, owed_ns] = ENTRY_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let us = |ns: u64, n: u64| ns as f64 / 1e3 / n.max(1) as f64;
+    tracing::info!(
+        "list entries at the timed binds since the line above: {n} taken, {:.2} us each; {quick} of them named by the list already, {:.2} us each; the rest {:.2} us each, of which {:.2} in the staged views' take and {:.2} making memory readable; {owed} owed entries read at standing lists, {:.2} us each",
+        us(ns, n),
+        us(quick_ns, quick),
+        us(ns.saturating_sub(quick_ns), n.saturating_sub(quick)),
+        us(take_ns, n.saturating_sub(quick)),
+        us(ready_ns, n.saturating_sub(quick)),
+        us(owed_ns, owed),
     );
 }
 
@@ -7451,7 +7542,13 @@ impl State {
                 table_count(5, 1);
                 return;
             }
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            let reading = BIND_TIMED.get().then(std::time::Instant::now);
+            let read = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e));
+            if let Some(began) = reading {
+                entry_count(6, 1);
+                entry_count(7, began.elapsed().as_nanos() as u64);
+            }
+            if let Some(lasts) = read {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -7718,6 +7815,7 @@ impl State {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
+        let mut lap = EntryLap::new();
         let count = |_what: usize| {
             #[cfg(feature = "diagnostics")]
             drawstat::add(_what, 1);
@@ -7753,6 +7851,7 @@ impl State {
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
+                lap.quick = true;
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, r, read && !q.texture);
                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
@@ -7766,7 +7865,7 @@ impl State {
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
         let after = |view: &View, staged: Option<&stage::Taken>| {
-            if read { readable(list, kind, view, staged) } else { None }
+            if read { lap.part(5, || readable(list, kind, view, staged)) } else { None }
         };
         // A buffer view the stage reads left null: counted by why for the
         // stage's program (`crate::nullviews`).
@@ -7779,7 +7878,7 @@ impl State {
             }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here => match lap.part(4, || stage::take(&r, &self.live)) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]

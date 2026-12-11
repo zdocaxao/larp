@@ -8022,7 +8022,15 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    // A texture's kept use says texture and a resolved copy
+                    // says buffer, with no look at the title's object.
+                    let texture = if taken.texture().is_some() {
+                        true
+                    } else if taken.answer().is_some() {
+                        false
+                    } else {
+                        crate::descriptor::host::is_texture_view(taken.view())
+                    };
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())

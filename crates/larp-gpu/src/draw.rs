@@ -1964,6 +1964,9 @@ struct Picks<T = crate::shadow::Shadow> {
     /// The keys of `by_watch` in order, so that a pass meets them with the
     /// copies' changes in one walk of both ([`watches_meeting`]).
     watch_order: std::collections::BTreeSet<(u64, u64)>,
+    /// Those of `watch_order` longer than [`LONG_WATCH`], met one by one
+    /// ([`watches_jumping`]).
+    long_watches: std::collections::BTreeSet<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1990,6 +1993,7 @@ impl<T> Default for Picks<T> {
             by_entry: Default::default(),
             by_watch: Default::default(),
             watch_order: Default::default(),
+            long_watches: Default::default(),
             spans: Default::default(),
             views: 0,
             published: None,
@@ -2147,6 +2151,7 @@ impl<T> Picks<T> {
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
                 self.watch_order.remove(&was.watch);
+                self.long_watches.remove(&was.watch);
             }
         }
         Some(was)
@@ -2185,6 +2190,9 @@ impl<T> Picks<T> {
         let at = self.by_watch.entry(picked.watch).or_default();
         if at.is_empty() {
             self.watch_order.insert(picked.watch);
+            if picked.watch.1 - picked.watch.0 > LONG_WATCH {
+                self.long_watches.insert(picked.watch);
+            }
         }
         at.insert(slot);
         self.slots.insert(slot, picked);
@@ -2301,6 +2309,74 @@ fn watches_meeting<'a>(
         (k < joined.len()).then(|| ((start, end), joined[k].0 < end))
     })
     .filter_map(|(watch, met)| met.then_some(watch))
+}
+
+/// Watches longer than this are kept apart too ([`Picks::long_watches`]):
+/// a watch no longer begins at most this far before a change it meets.
+const LONG_WATCH: u64 = 1 << 20;
+
+/// The watches of `order` that meet a range of `joined` (apart, in order),
+/// in order, each once: for each change those beginning from
+/// [`LONG_WATCH`] before it to its end, and each of `long` (those of
+/// `order` longer than that) by a search. `None` where the changes' stretches
+/// hold more watches than `order` has: a walk of them all
+/// ([`watches_meeting`]) costs less.
+fn watches_jumping(
+    joined: &[(u64, u64)],
+    order: &std::collections::BTreeSet<(u64, u64)>,
+    long: &std::collections::BTreeSet<(u64, u64)>,
+) -> Option<Vec<(u64, u64)>> {
+    let mut found = Vec::new();
+    let mut budget = order.len();
+    for &(start, end) in joined {
+        for &(s, e) in order.range((start.saturating_sub(LONG_WATCH), 0)..(end, 0)) {
+            budget = budget.checked_sub(1)?;
+            if e > start && e - s <= LONG_WATCH {
+                found.push((s, e));
+            }
+        }
+    }
+    found.extend(long.iter().copied().filter(|&w| meets(joined, w)));
+    found.sort_unstable();
+    found.dedup();
+    Some(found)
+}
+
+#[test]
+fn watches_jumping_finds_what_meets_finds() {
+    let mut seed = 0x51_7cc1_b727_220au64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..400 {
+        let span = if round % 3 == 0 { 64 << 20 } else { 4 << 20 };
+        let changes: Vec<(u64, u64)> = (0..next() % 30)
+            .map(|_| {
+                let a = next() % span;
+                (a, a + 1 + next() % 5000)
+            })
+            .collect();
+        let joined = joined(changes);
+        let mut order = std::collections::BTreeSet::new();
+        let mut long = std::collections::BTreeSet::new();
+        for _ in 0..next() % 300 {
+            let a = next() % span;
+            let len = if next() % 10 == 0 { LONG_WATCH + next() % (8 << 20) } else { 1 + next() % LONG_WATCH };
+            order.insert((a, a + len));
+            if len > LONG_WATCH {
+                long.insert((a, a + len));
+            }
+        }
+        let searched: Vec<(u64, u64)> = order.iter().copied().filter(|&w| meets(&joined, w)).collect();
+        if let Some(jumped) = watches_jumping(&joined, &order, &long) {
+            assert_eq!(jumped, searched);
+        }
+        let walked: Vec<(u64, u64)> = watches_meeting(&joined, &order).collect();
+        assert_eq!(walked, searched);
+    }
 }
 
 /// `LARP_HEAP_MERGE=1|ab`: the heap pass meets its watched ranges with the
@@ -2445,8 +2521,15 @@ static PASS_WAITERS: Mutex<Option<std::collections::HashMap<u64, (u64, bool)>>> 
 static PASS_WAITER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// A finished pass's spans and frame by its number, for the list that
 /// asked for it.
-static PASS_RESULTS: Mutex<Vec<(u64, std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>, u64)>> =
-    Mutex::new(Vec::new());
+static PASS_RESULTS: Mutex<Vec<(u64, PassResult, u64)>> = Mutex::new(Vec::new());
+
+/// What a pass of the thread leaves for the list that asked: its spans, or
+/// their refreshes worked out on the thread (`crate::shadow::prepare_spans`,
+/// with `LARP_SPANS_BATCH`, outside diagnostics builds).
+enum PassResult {
+    Spans(std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>),
+    Prepared(crate::shadow::PreparedSpans),
+}
 /// Since the last report line: lists that waited at submission, the
 /// nanoseconds they waited, the nanoseconds of the spans' refreshes there,
 /// and the passes the thread ran with their nanoseconds.
@@ -2550,10 +2633,15 @@ fn pass_run(job: PassJob) {
         HEAP_BUFFER_MICROS.fetch_add(looked.started.elapsed().as_micros() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES_LINE.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS_LINE.fetch_add(looked.started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let result = if cfg!(not(feature = "diagnostics")) && crate::shadow::spans_batch_now() {
+            PassResult::Prepared(crate::shadow::prepare_spans(&looked.spans, job.frame))
+        } else {
+            PassResult::Spans(looked.spans)
+        };
         let mut results = PASS_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
         // Results no list took (its list reset unsubmitted) go after 64.
         results.retain(|r| r.0 + 64 > job.seq);
-        results.push((job.seq, looked.spans, job.frame));
+        results.push((job.seq, result, job.frame));
     }
     PASS_SUBMIT[3].fetch_add(1, Ordering::Relaxed);
     PASS_SUBMIT[4].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2586,10 +2674,22 @@ pub(crate) fn heap_pass_ready(runs: &[&HostList]) {
             let mut results = PASS_RESULTS.lock().unwrap_or_else(|e| e.into_inner());
             results.iter().position(|r| r.0 == seq).map(|i| results.swap_remove(i))
         };
-        let Some((_, spans, frame)) = taken else {
+        let Some((_, result, frame)) = taken else {
             continue;
         };
         let refreshing = std::time::Instant::now();
+        let spans = match result {
+            PassResult::Prepared(prepared) => {
+                HEAP_BEFORE_PARTS[5].fetch_add(prepared.spans as u64, Ordering::Relaxed);
+                HEAP_BEFORE_PARTS[6].fetch_add(prepared.refreshed, Ordering::Relaxed);
+                crate::shadow::apply_spans(list, prepared);
+                let ns = refreshing.elapsed().as_nanos() as u64;
+                heap_pass_note(2, ns);
+                PASS_SUBMIT[2].fetch_add(ns, Ordering::Relaxed);
+                continue;
+            }
+            PassResult::Spans(spans) => spans,
+        };
         let refreshed = if crate::shadow::spans_batch_now() {
             crate::shadow::refresh_spans(list, &spans, frame)
         } else {
@@ -2704,12 +2804,20 @@ fn pass_looks(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Ho
                     if heap_merge_now() {
                         let from = slots.len();
                         let mut met = 0u64;
-                        for watch in watches_meeting(&changes, &picks.watch_order) {
+                        // The watches that meet each change, found from it
+                        // in the order where a walk of them all costs more.
+                        let jumped = watches_jumping(&changes, &picks.watch_order, &picks.long_watches);
+                        let mut name = |watch: (u64, u64)| {
                             if let Some(at) = picks.by_watch.get(&watch) {
                                 met += 1;
                                 slots.extend(at.iter().copied());
                             }
+                        };
+                        match &jumped {
+                            Some(jumped) => jumped.iter().for_each(|&watch| name(watch)),
+                            None => watches_meeting(&changes, &picks.watch_order).for_each(name),
                         }
+                        HEAP_NAMING[if jumped.is_some() { 8 } else { 9 }].fetch_add(1, Ordering::Relaxed);
                         HEAP_NAMING[4].fetch_add(picks.watch_order.len() as u64, Ordering::Relaxed);
                         HEAP_NAMING[5].fetch_add(met, Ordering::Relaxed);
                         HEAP_NAMING[6].fetch_add((slots.len() - from) as u64, Ordering::Relaxed);
@@ -2949,7 +3057,9 @@ static HEAP_BEFORE_PARTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// naming those whose copies changed, the changes.
 /// Then the watches kept, those met, the slots they named (twins too),
 /// and the changes once joined.
-static HEAP_NAMING: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Then the passes whose watches met were found from the changes
+/// ([`watches_jumping`]), and those that walked them all.
+static HEAP_NAMING: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The slots `by_entry` holds for any of `entries`, onto `slots` (in no
 /// order, maybe twice: the pass sorts them and drops the twins): a search
@@ -3036,11 +3146,11 @@ fn heap_pass_line() {
     let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let [b_lock, b_changes, b_named, b_sorted, b_all, spans_n, spans_refreshed] =
         HEAP_BEFORE_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    let [entries_ns, entries_n, changes_ns, changes_n, watches, met, named, joined_n] =
+    let [entries_ns, entries_n, changes_ns, changes_n, watches, met, named, joined_n, jumped, walked] =
         HEAP_NAMING.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let each = |n: u64| n as f64 / passes.max(1) as f64;
     tracing::info!(
-        "heap pass naming its slots, each: {:.2} ms for {:.0} released entries, {:.2} ms for {:.0} changes of copies ({:.0} joined; of {:.0} watches {:.0} met, naming {:.0} slots)",
+        "heap pass naming its slots, each: {:.2} ms for {:.0} released entries, {:.2} ms for {:.0} changes of copies ({:.0} joined; of {:.0} watches {:.0} met, naming {:.0} slots; found from the changes {jumped} times, by a walk of all {walked})",
         each(entries_ns) / 1e6,
         each(entries_n),
         each(changes_ns) / 1e6,

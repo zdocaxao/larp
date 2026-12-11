@@ -5060,6 +5060,51 @@ pub(crate) fn refresh_spans(list: &HostList, spans: &[(Arc<Shadow>, u64, u64)], 
     refreshed
 }
 
+/// The heap pass's spans worked out for a list away from it, on the pass's
+/// own thread ([`prepare_spans`]), and given to the list at its submission
+/// ([`apply_spans`]): what [`refresh_spans`] does, its locks of the list's
+/// alone left.
+pub(crate) struct PreparedSpans {
+    held: Vec<Arc<Shadow>>,
+    open: Vec<Arc<crate::bufobj::Object>>,
+    later: Vec<(Arc<Shadow>, usize, usize, crate::askwhy::Ask)>,
+    pub(crate) refreshed: u64,
+    pub(crate) spans: usize,
+}
+
+/// [`refresh_spans`] of `spans` for `frame`, all but the list's part.
+pub(crate) fn prepare_spans(spans: &[(Arc<Shadow>, u64, u64)], frame: u64) -> PreparedSpans {
+    let mut p = PreparedSpans { held: Vec::new(), open: Vec::new(), later: Vec::new(), refreshed: 0, spans: spans.len() };
+    for (shadow, from, to) in spans {
+        if shadow.unwatched() && !shadow.whole_due(frame) {
+            continue;
+        }
+        p.refreshed += 1;
+        if shadow.owned {
+            p.held.push(shadow.clone());
+            if let Some(object) = &shadow.uploaded
+                && object.lock_open()
+            {
+                p.open.push(object.clone());
+            }
+            continue;
+        }
+        let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from);
+        let len = (to - from).min(shadow.start + shadow.len - from);
+        p.later.push((shadow.clone(), *from as usize, len as usize, ask));
+    }
+    p
+}
+
+/// The list's part of [`refresh_spans`], with what [`prepare_spans`] made.
+pub(crate) fn apply_spans(list: &HostList, p: PreparedSpans) {
+    list.hold_copies_owned(p.held);
+    for object in &p.open {
+        let _ = list.note_open_use(object);
+    }
+    list.defer_refreshes_owned(p.later);
+}
+
 fn lost(copy: Arc<Shadow>) {
     #[cfg(feature = "diagnostics")]
     if !copy.fed {

@@ -850,10 +850,100 @@ impl Feed {
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
-        take(from, data, byte_len);
+        if DEFER.get() {
+            // `LARP_FEED_UNLOCKED`: the bytes are taken once the lock is let
+            // go ([`take_deferred`]); a send waits for them ([`INFLIGHT`]).
+            INFLIGHT.fetch_add(1, Ordering::Relaxed);
+            LATER.with_borrow_mut(|later| later.push((from, data as usize, byte_len)));
+        } else {
+            take(from, data, byte_len);
+        }
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+}
+
+/// `LARP_FEED_UNLOCKED=1|ab`: an announcement's large writes (over
+/// [`SMALL_MAX`]) are queued under the feed's lock and their bytes taken
+/// from title memory after it is let go, so the threads that announce do
+/// not wait on one another's copies; `ab` by turns, one report line each.
+/// A queued write's bytes are taken after the title wrote them, as under
+/// the lock, so what the queue holds last for a byte is no older; a send
+/// waits until every queued write's bytes are in ([`INFLIGHT`]).
+fn unlocked_now() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("LARP_FEED_UNLOCKED").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("ab") => {
+            crate::threadcpu::on_line_ended(unlocked_line);
+            2
+        }
+        _ => 0,
+    }) {
+        1 => true,
+        2 => UNLOCKED_NOW.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+static UNLOCKED_NOW: AtomicBool = AtomicBool::new(true);
+/// Since the last line: the sends that waited for bytes still being taken,
+/// and the microseconds they waited.
+static SEND_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn unlocked_line() {
+    let was = UNLOCKED_NOW.fetch_xor(true, Ordering::Relaxed);
+    let [n, us] = SEND_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "the fed graphics heap: large writes' bytes taken {} for the line above (LARP_FEED_UNLOCKED); {n} sends waited {:.2} ms in all",
+        if was { "after the lock" } else { "under the lock" },
+        us as f64 / 1e3,
+    );
+}
+
+/// Queued writes whose bytes are not yet taken ([`take_deferred`]).
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// Whether this thread's [`Feed::queue`] leaves large writes' bytes for
+    /// after the lock (set by [`written`] around its queuing).
+    static DEFER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Those writes: title address, upload memory, bytes.
+    static LATER: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes this thread's deferred writes' bytes, with the feed's lock let go.
+fn take_deferred() {
+    let n = LATER.with_borrow_mut(|later| {
+        for &(from, data, len) in later.iter() {
+            take(from, data as *mut u8, len);
+        }
+        let n = later.len();
+        later.clear();
+        n
+    });
+    if n > 0 {
+        INFLIGHT.fetch_sub(n, Ordering::Release);
+    }
+}
+
+/// Under the feed's lock, before its queue is taken: waits until every
+/// queued write's bytes are in (those taking them hold no lock).
+fn wait_inflight() {
+    if INFLIGHT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    while INFLIGHT.load(Ordering::Acquire) != 0 {
+        if began.elapsed() > std::time::Duration::from_millis(200) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("the fed graphics heap: a send waited 200 ms for queued bytes and went on (said once)"));
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    SEND_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    SEND_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -1113,6 +1203,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
+            #[cfg(not(feature = "diagnostics"))]
+            DEFER.set(unlocked_now());
             for (a, b) in pieces {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
@@ -1141,8 +1233,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        DEFER.set(false);
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        take_deferred();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -2248,6 +2342,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         }
         break (guard, held);
     };
+    wait_inflight();
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     let out = if guard.queued.is_empty() {
         None

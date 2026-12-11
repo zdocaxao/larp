@@ -3129,6 +3129,11 @@ fn slots_of_entries_walk_finds_what_searches_find() {
     }
 }
 
+/// Since the last report line: tables a bind stood up ([`State::stand`])
+/// and their nanoseconds (with the make timing on), entries a build took
+/// afresh and those of them the binding stage reads.
+static TABLE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// The names of [`BIND_PARTS`]' rows: the parts of a bind, in order.
 const BIND_PART_NAMES: [&str; 6] =
     ["pipeline, heaps and signature", "tables' lists", "memory by address", "user data", "root views", "root writable views"];
@@ -3194,6 +3199,11 @@ impl BindLaps {
 }
 
 fn bind_line() {
+    let [stands, stand_ns, fresh, fresh_read] = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "tables at binds since the line above: {stands} stood up, {:.2} us each; {fresh} entries taken afresh by builds, {fresh_read} of them read by the binding stage",
+        stand_ns as f64 / 1e3 / stands.max(1) as f64,
+    );
     let parts = BIND_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let binds = parts[6].max(1);
     let each: Vec<String> = BIND_PART_NAMES
@@ -6798,7 +6808,12 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            let standing = crate::descriptor::host::MAKE_TIMED.load(Ordering::Relaxed).then(std::time::Instant::now);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            if let Some(began) = standing {
+                TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+                TABLE_COUNTS[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -7160,6 +7175,8 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
+                TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                TABLE_COUNTS[3].fetch_add(u64::from(reads.has(k)), Ordering::Relaxed);
                 let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
                         built.bytes.push(slot);

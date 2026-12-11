@@ -2434,6 +2434,10 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
     )
 }
 
+/// The draws a frame of the last frame-rate line: a menu or a loading
+/// screen has a few, the world thousands (`crate::stall`'s hitches).
+pub(crate) static LINE_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The frame line's words for the card's busy share ([`card_clock_line`]).
 fn busy_text(busy: Option<f64>) -> String {
     match busy {
@@ -15770,6 +15774,7 @@ impl Meter {
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 std::mem::take(&mut self.headline).figures();
+            LINE_DRAWS.store(draws as u64, Ordering::Relaxed);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \

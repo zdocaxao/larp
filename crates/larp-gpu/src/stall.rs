@@ -247,7 +247,8 @@ fn after_s() -> u64 {
 /// `LARP_STALL_STACKS_MS=<ms>`: when no frame has begun for that long
 /// (a hitch, not a stop), every thread's stack, three times a run at most
 /// and 20 s apart at least: where the title's threads wait in a hitch of a
-/// second or two, which the stall's report at `LARP_STALL_S` never sees.
+/// second or two, which the stall's report at `LARP_STALL_S` never sees;
+/// in the world only, a frame-rate line of a thousand draws a frame.
 /// 0 (unset) for none; at least 200.
 fn short_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -321,7 +322,13 @@ pub(crate) fn start() {
                     (frame, since, said, hitch) = (now, std::time::Instant::now(), 0, false);
                     continue;
                 }
-                if !hitch && short_ms() != 0 && since.elapsed().as_millis() >= u128::from(short_ms()) {
+                // In the world only (the last frame-rate line's frames had
+                // a thousand draws or more), not in menus and loading.
+                if !hitch
+                    && short_ms() != 0
+                    && crate::host::LINE_DRAWS.load(Relaxed) >= 1000
+                    && since.elapsed().as_millis() >= u128::from(short_ms())
+                {
                     hitch = true;
                     short_stacks(since.elapsed().as_millis(), frame);
                 }

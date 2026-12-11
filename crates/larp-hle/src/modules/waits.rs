@@ -236,8 +236,40 @@ fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
         .min(MAX_WAIT_SPIN_US)
 }
 
+/// `LARP_WAIT_SPIN_US=ab:<us>`: the spin window on and off by turns, a
+/// report line each ([`spin_line`]), to measure it against the same scenes.
+fn spin_ab() -> Option<u32> {
+    static AB: OnceLock<Option<u32>> = OnceLock::new();
+    *AB.get_or_init(|| {
+        let raw = std::env::var("LARP_WAIT_SPIN_US").ok()?;
+        let us = raw.trim().strip_prefix("ab:")?.trim().parse::<u32>().ok()?.min(MAX_WAIT_SPIN_US);
+        tracing::info!(spin_us = us, "title waits: LARP_WAIT_SPIN_US by turns, a report line each");
+        larp_gpu::threadcpu::on_line_ended(spin_line);
+        Some(us)
+    })
+}
+
+static SPIN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Since the last report line: the title's single-object waits that could
+/// spin, those that ended while spinning, and those that blocked after it.
+static SPIN_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn spin_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [waits, spun, blocked] = SPIN_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let on = SPIN_ON.fetch_xor(true, Relaxed);
+    tracing::info!(
+        "title waits for the line above: spin {} (LARP_WAIT_SPIN_US); {waits} waits, {spun} ended while spinning, {blocked} blocked",
+        if on { "on" } else { "off" },
+    );
+}
+
 /// The spin window is fixed at module initialization, before title imports are resolved.
 fn wait_spin_us() -> u32 {
+    if let Some(us) = spin_ab() {
+        return if SPIN_ON.load(std::sync::atomic::Ordering::Relaxed) { us } else { 0 };
+    }
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
         let raw = std::env::var("LARP_WAIT_SPIN_US").ok();
@@ -279,6 +311,10 @@ fn wait_spin_us() -> u32 {
 /// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
 #[inline]
 fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if timeout_ms != 0 {
+        SPIN_COUNTS[0].fetch_add(1, Relaxed);
+    }
     if timeout_ms == 0 || spin_us == 0 {
         return wait(timeout_ms);
     }
@@ -293,6 +329,7 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
 
         let result = wait(0);
         if result != WAIT_TIMEOUT {
+            SPIN_COUNTS[1].fetch_add(1, Relaxed);
             return result;
         }
 
@@ -310,6 +347,7 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
         }
     }
 
+    SPIN_COUNTS[2].fetch_add(1, Relaxed);
     wait(timeout_ms)
 }
 

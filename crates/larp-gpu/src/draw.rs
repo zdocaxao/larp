@@ -2394,6 +2394,15 @@ fn heap_pass_line() {
             (n > 0).then(|| format!("{name} {n} ({:.1} ms; {slow} over 20 us, {:.1} ms)", ms(ns), ms(slow_ns)))
         })
         .collect();
+    let copies: Vec<String> = crate::shadow::COPIES_MADE
+        .iter()
+        .zip(crate::shadow::COPIES_MADE_NAMES)
+        .filter_map(|(row, name)| {
+            let [n, ns, bytes, slow] = row.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            (n > 0).then(|| format!("{name} {n} ({:.1} ms, {:.1} MB, {slow} over 100 us)", ms(ns), bytes as f64 / 1e6))
+        })
+        .collect();
+    tracing::info!("host copies made by lookups since the line above: {}", copies.join(", "));
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Ordering::Relaxed)).collect();
     static MADE_BEFORE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
     let mut made_before = MADE_BEFORE.lock().unwrap_or_else(|e| e.into_inner());

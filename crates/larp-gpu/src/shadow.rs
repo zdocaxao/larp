@@ -4779,6 +4779,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        let making_began = std::time::Instant::now();
+        let plan_kind = match &plan {
+            Plan::Uploaded(_) => 0,
+            Plan::Owned => 1,
+            Plan::Fed(..) => 2,
+            Plan::Mirrored => 3,
+        };
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
@@ -4789,6 +4796,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        note_copy_made(plan_kind, making_began.elapsed().as_nanos() as u64, bytes);
         // Register carded copies before publishing `entry.shadow` so concurrent
         // `card_dirty` sweeps cannot miss dirty ranges written right after `drop(map)`.
         if copy.card.is_some() {
@@ -4857,10 +4865,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
+            let sent_from = std::time::Instant::now();
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
                 None if first => no_upload(&copy),
                 None => {}
+            }
+            if first {
+                note_copy_made(4, sent_from.elapsed().as_nanos() as u64, copy.len);
             }
             if let Some(old) = old {
                 crate::host::retire(old);
@@ -4874,6 +4886,25 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
 /// A copy [`lookup`] made and did not store, let go with no lock of the
 /// table held (counted, diagnostics builds). The fed heap's copy is not
 /// lost: the feed holds it.
+/// The names of [`COPIES_MADE`]' rows.
+pub(crate) const COPIES_MADE_NAMES: [&str; 5] =
+    ["of a buffer object", "of memory the card owns", "of the fed heap", "mirrored", "first uploads"];
+
+/// Since the last report line, of host copies made by a lookup, by how
+/// they were made ([`COPIES_MADE_NAMES`]; the last row: their first
+/// uploads): how many, nanoseconds, bytes, those over 100 us.
+pub(crate) static COPIES_MADE: [[AtomicU64; 4]; 5] = [const { [const { AtomicU64::new(0) }; 4] }; 5];
+
+fn note_copy_made(kind: usize, ns: u64, bytes: u64) {
+    let row = &COPIES_MADE[kind];
+    row[0].fetch_add(1, Ordering::Relaxed);
+    row[1].fetch_add(ns, Ordering::Relaxed);
+    row[2].fetch_add(bytes, Ordering::Relaxed);
+    if ns > 100_000 {
+        row[3].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn lost(copy: Arc<Shadow>) {
     #[cfg(feature = "diagnostics")]
     if !copy.fed {

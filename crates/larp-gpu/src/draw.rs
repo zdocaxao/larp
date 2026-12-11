@@ -1057,6 +1057,9 @@ struct Reads<'a> {
     named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
+    /// The stage may take the word of any entry as a slot
+    /// (`TablePlan::every_slot`): every entry is read.
+    every: bool,
 }
 
 impl Reads<'_> {
@@ -1333,6 +1336,11 @@ const OWN_SHIFT: u32 = 30;
 /// In an entry of [`Built::entries`]: making its memory readable is owed at
 /// its next read by a stage ([`Built`]).
 const OWED: u32 = 1 << 29;
+/// In an entry of [`Built::entries`]: its word is not taken yet, the null
+/// slot stands in it (`LARP_TABLE_LAZY`): no stage that bound the list read
+/// it. It is also [`OWED`], and the first bind whose stage reads it takes
+/// it ([`State::stand`]).
+const UNFILLED: u32 = 1 << 26;
 /// In an entry of [`Built::entries`]: where its [`Lasts`] is (two bits).
 const LASTS_SHIFT: u32 = 27;
 
@@ -3132,7 +3140,41 @@ fn slots_of_entries_walk_finds_what_searches_find() {
 /// Since the last report line: tables a bind stood up ([`State::stand`])
 /// and their nanoseconds (with the make timing on), entries a build took
 /// afresh and those of them the binding stage reads.
-static TABLE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Then the entries left for later (`LARP_TABLE_LAZY`) and those taken
+/// later.
+static TABLE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `LARP_TABLE_LAZY=1|ab`: a list's entries the binding stage does not
+/// read are left for the first bind whose stage reads them ([`UNFILLED`]);
+/// `ab`, by turns, a report line each.
+fn table_lazy_now() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_TABLE_LAZY").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok(v) if v.eq_ignore_ascii_case("ab") => 2,
+            _ => 0,
+        };
+        if mode == 2 {
+            crate::threadcpu::on_line_ended(table_lazy_line);
+        }
+        if mode != 0 {
+            tracing::info!(ab = mode == 2, "descriptor tables: LARP_TABLE_LAZY, entries no stage read left for the first that does");
+        }
+        mode
+    }) {
+        1 => true,
+        2 => TABLE_LAZY_ON.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+static TABLE_LAZY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn table_lazy_line() {
+    let on = TABLE_LAZY_ON.fetch_xor(true, Ordering::Relaxed);
+    tracing::info!("descriptor tables: entries no stage read {} for the line above (LARP_TABLE_LAZY)", if on { "left for later" } else { "taken at once" });
+}
 
 /// The names of [`BIND_PARTS`]' rows: the parts of a bind, in order.
 const BIND_PART_NAMES: [&str; 6] =
@@ -3199,9 +3241,9 @@ impl BindLaps {
 }
 
 fn bind_line() {
-    let [stands, stand_ns, fresh, fresh_read] = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [stands, stand_ns, fresh, fresh_read, left, taken_later] = TABLE_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     tracing::info!(
-        "tables at binds since the line above: {stands} stood up, {:.2} us each; {fresh} entries taken afresh by builds, {fresh_read} of them read by the binding stage",
+        "tables at binds since the line above: {stands} stood up, {:.2} us each; {fresh} entries taken afresh by builds, {fresh_read} of them read by the binding stage; {left} left for later, {taken_later} taken later",
         stand_ns as f64 / 1e3 / stands.max(1) as f64,
     );
     let parts = BIND_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -6805,7 +6847,7 @@ impl State {
                 }
                 &selected[..]
             };
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks, every: table_plan.every_slot };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let standing = crate::descriptor::host::MAKE_TIMED.load(Ordering::Relaxed).then(std::time::Instant::now);
@@ -7021,6 +7063,7 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        let lazy = !reads.every && !table_cache_on() && table_lazy_now();
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -7177,7 +7220,19 @@ impl State {
                 }
                 TABLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
                 TABLE_COUNTS[3].fetch_add(u64::from(reads.has(k)), Ordering::Relaxed);
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let bytes = title(k).and_then(|_| bytes_word(list, host, handle(k)));
+                if lazy && bytes.is_none() && title(k).is_some() && !reads.has(k) {
+                    // Left for the first bind whose stage reads it.
+                    let null = host.title_null();
+                    changed |= built.words[k as usize] != null;
+                    built.words[k as usize] = null;
+                    built.at[k as usize] = i as u16 + 1;
+                    built.records[i] = None;
+                    built.entries[i] = e & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT) | UNFILLED | OWED;
+                    TABLE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let entry = match bytes {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -7224,10 +7279,12 @@ impl State {
             let mut changed = false;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
-                // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                // (Bytes named by their place lie there for the run; an
+                // entry left for later stays so unless this stage reads it.)
+                if built.bytes.contains(&(k as TableSlot)) || *e & UNFILLED != 0 && !(reads.every || reads.has(k)) {
                     continue;
                 }
+                *e &= !UNFILLED;
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
@@ -7287,10 +7344,31 @@ impl State {
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
         let mut worked = 0;
+        let mut filled = false;
+        let mut unmade = false;
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
+            if e & UNFILLED != 0 {
+                // Its word taken now, at the first bind that reads it.
+                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let Some(entry) = state.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), true, None)
+                else {
+                    unmade = true;
+                    return;
+                };
+                filled |= entry.word != built.words[k as usize];
+                built.words[k as usize] = entry.word;
+                built.records[i] = record;
+                built.entries[i] = walked(e & !UNFILLED, &entry);
+                if !entry.owed {
+                    built.owed -= 1;
+                    built.owing[k as usize / 64] &= !(1 << (k % 64));
+                }
+                TABLE_COUNTS[5].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
@@ -7308,6 +7386,26 @@ impl State {
             if !reads.names(k) && built.owes(k) && !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0) {
                 work(self, built, k);
             }
+        }
+        if reads.every {
+            // A stage that may take any entry's word as a slot: every entry
+            // left for later is taken now.
+            let unfilled: Vec<u32> =
+                built.entries.iter().filter(|&&e| e & UNFILLED != 0).map(|&e| e & tablefill::INDEX).collect();
+            for k in unfilled {
+                work(self, built, k);
+            }
+        }
+        if unmade {
+            built.made = false;
+            return None;
+        }
+        if filled {
+            let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                built.made = false;
+                return None;
+            };
+            (built.chunk, built.offset) = place;
         }
         built.found.clear();
         if !stands {

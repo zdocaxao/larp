@@ -3505,7 +3505,7 @@ fn bind_line() {
     let q = PART_NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let per = |ns: u64| ns as f64 / 1e3 / binds as f64;
     tracing::info!(
-        "table parts at the timed binds since the line above, us a bind: a stage's lists {:.2} before its tables, {:.2} before the tables' stands, {:.2} after them, {:.2} after the tables ({} stages, {} tables); builds {:.2} a bind: {:.2} before their entries, {:.2} in them ({:.2} of it naming bytes' places), {:.2} after them ({:.2} of it the put); owed work {:.2} ({} stands)",
+        "table parts at the timed binds since the line above, us a bind: a stage's lists {:.2} before its tables, {:.2} before the tables' stands, {:.2} after them, {:.2} after the tables ({} stages, {} tables); builds {:.2} a bind: {:.2} before their entries, {:.2} in them ({:.2} of it naming bytes' places), {:.2} after them ({:.2} of it the put); owed work {:.2} ({} stands); tables read as a list of the stage's own {} ({} of them naming past the table's end)",
         per(q[7]),
         per(q[8]),
         per(q[9]),
@@ -3520,6 +3520,8 @@ fn bind_line() {
         per(q[5]),
         per(q[6]),
         q[13],
+        q[14],
+        q[15],
     );
 }
 
@@ -7143,6 +7145,10 @@ impl State {
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
+                if st.is_some() {
+                    part_add(14, 1);
+                    part_add(15, u64::from(reach as usize > len));
+                }
                 if reach > built.count {
                     once!(
                         slot,

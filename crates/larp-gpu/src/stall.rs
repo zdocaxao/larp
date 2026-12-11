@@ -244,6 +244,37 @@ fn after_s() -> u64 {
     *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
 }
 
+/// `LARP_STALL_STACKS_MS=<ms>`: when no frame has begun for that long
+/// (a hitch, not a stop), every thread's stack, three times a run at most
+/// and 20 s apart at least: where the title's threads wait in a hitch of a
+/// second or two, which the stall's report at `LARP_STALL_S` never sees.
+/// 0 (unset) for none; at least 200.
+fn short_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("LARP_STALL_STACKS_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if ms == 0 { 0 } else { ms.max(200) }
+    })
+}
+
+/// [`short_ms`]'s stacks for a hitch of `ms` at `frame`, within its limits.
+fn short_stacks(ms: u128, frame: u64) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let Some(dump) = STACKS.get() else { return };
+    let now = now_ms();
+    let last = LAST.load(Relaxed);
+    if SAID.load(Relaxed) >= 3 || (last != 0 && now.saturating_sub(last) < 20_000) {
+        return;
+    }
+    let n = SAID.fetch_add(1, Relaxed) + 1;
+    LAST.store(now, Relaxed);
+    tracing::warn!(
+        "stall: a hitch, no frame begun for {ms} ms (frame {frame}); every thread's stack follows (LARP_STALL_STACKS_MS, {n} of 3)"
+    );
+    dump();
+}
+
 /// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
 /// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
 /// cmd keeps the space, and a padded `0` must still turn the watcher off.
@@ -280,14 +311,19 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            let mut hitch = false;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since, said, hitch) = (now, std::time::Instant::now(), 0, false);
                     continue;
+                }
+                if !hitch && short_ms() != 0 && since.elapsed().as_millis() >= u128::from(short_ms()) {
+                    hitch = true;
+                    short_stacks(since.elapsed().as_millis(), frame);
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {

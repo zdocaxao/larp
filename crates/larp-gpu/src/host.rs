@@ -13756,6 +13756,41 @@ impl HostList {
     /// place in `held_lately` takes no lock (a table's entries ask once per
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
+    /// [`HostList::hold_copy`] of each of `copies`, under one lock.
+    pub(crate) fn hold_copies(&self, copies: &[&std::sync::Arc<crate::shadow::Shadow>]) {
+        if copies.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred.copies_held.reserve(copies.len());
+        for &shadow in copies {
+            let copy = std::sync::Arc::as_ptr(shadow) as usize;
+            let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+            if lately.load(Ordering::Relaxed) == copy {
+                continue;
+            }
+            deferred.copies_held.entry(copy).or_insert_with(|| shadow.clone());
+            lately.store(copy, Ordering::Relaxed);
+        }
+    }
+
+    /// [`HostList::defer_refresh`] of each of `refreshes` (copy, address,
+    /// bytes, why), under one lock.
+    pub(crate) fn defer_refreshes(&self, refreshes: &[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask)]) {
+        if refreshes.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred.refreshed.reserve(refreshes.len());
+        deferred.copies.reserve(refreshes.len());
+        for &(shadow, address, len, ask) in refreshes {
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if deferred.refreshed.insert(key) {
+                deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+            }
+        }
+    }
+
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         // (A copy is its own line of memory at least: the bits above 6.)

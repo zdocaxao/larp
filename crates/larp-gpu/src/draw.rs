@@ -2377,6 +2377,65 @@ static LOOK_PARTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// and those refreshed.
 static HEAP_BEFORE_PARTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Since the last report line, of the heap pass's naming of its slots:
+/// nanoseconds naming those of released entries, the entries, nanoseconds
+/// naming those whose copies changed, the changes.
+static HEAP_NAMING: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The slots `by_entry` holds for any of `entries`, onto `slots` (in no
+/// order, maybe twice: the pass sorts them and drops the twins): a search
+/// each where the entries are few against the slots, else one walk of both
+/// in order.
+fn slots_of_entries(by_entry: &std::collections::BTreeSet<(u32, u32)>, mut entries: Vec<u32>, slots: &mut Vec<u32>) {
+    if entries.len().saturating_mul(16) < by_entry.len() {
+        for entry in entries {
+            slots.extend(by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+        }
+        return;
+    }
+    entries.sort_unstable();
+    entries.dedup();
+    let mut next = entries.iter().copied().peekable();
+    for &(entry, slot) in by_entry {
+        while next.peek().is_some_and(|&e| e < entry) {
+            next.next();
+        }
+        match next.peek() {
+            None => break,
+            Some(&e) if e == entry => slots.push(slot),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn slots_of_entries_walk_finds_what_searches_find() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for round in 0..300 {
+        let by_entry: std::collections::BTreeSet<(u32, u32)> =
+            (0..next() % 200).map(|_| ((next() % 50) as u32, (next() % 1000) as u32)).collect();
+        let n = if round % 2 == 0 { next() % 4 } else { next() % 100 };
+        let entries: Vec<u32> = (0..n).map(|_| (next() % 60) as u32).collect();
+        let mut searched: Vec<u32> = entries
+            .iter()
+            .flat_map(|&e| by_entry.range((e, 0)..=(e, u32::MAX)).map(|&(_, s)| s))
+            .collect();
+        let mut found = Vec::new();
+        slots_of_entries(&by_entry, entries, &mut found);
+        searched.sort_unstable();
+        searched.dedup();
+        found.sort_unstable();
+        found.dedup();
+        assert_eq!(found, searched);
+    }
+}
+
 /// Since the last report line: heap passes by the thread that ran them.
 static PASS_THREADS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
 
@@ -2394,6 +2453,14 @@ fn heap_pass_line() {
     let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let [b_lock, b_changes, b_named, b_sorted, b_all, spans_n, spans_refreshed] =
         HEAP_BEFORE_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [entries_ns, entries_n, changes_ns, changes_n] = HEAP_NAMING.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "heap pass naming its slots, each: {:.2} ms for {:.0} released entries, {:.2} ms for {:.0} changes of copies",
+        entries_ns as f64 / 1e6 / passes.max(1) as f64,
+        entries_n as f64 / passes.max(1) as f64,
+        changes_ns as f64 / 1e6 / passes.max(1) as f64,
+        changes_n as f64 / passes.max(1) as f64,
+    );
     let mut threads = std::mem::take(&mut *PASS_THREADS.lock().unwrap_or_else(|e| e.into_inner()));
     threads.sort_by_key(|t| std::cmp::Reverse(t.1));
     let per = |ns: u64| ns as f64 / 1e6 / passes.max(1) as f64;
@@ -4605,10 +4672,13 @@ impl State {
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
-                for entry in entries {
-                    slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
-                }
+                let naming = std::time::Instant::now();
+                HEAP_NAMING[1].fetch_add(entries.len() as u64, Ordering::Relaxed);
+                slots_of_entries(&picks.by_entry, entries, &mut slots);
+                HEAP_NAMING[0].fetch_add(naming.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 let released = slots.len();
+                let naming = std::time::Instant::now();
+                HEAP_NAMING[3].fetch_add(changes.len() as u64, Ordering::Relaxed);
                 if !changes.is_empty() {
                     let changes = joined(changes);
                     if heap_merge_now() {
@@ -4644,6 +4714,7 @@ impl State {
                         }
                     }
                 }
+                HEAP_NAMING[2].fetch_add(naming.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4848,12 +4919,16 @@ impl State {
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
         let mut refreshed = 0u64;
-        for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
+        if crate::shadow::spans_batch_now() {
+            refreshed = crate::shadow::refresh_spans(list, &spans, frame);
+        } else {
+            for (shadow, from, to) in spans.iter() {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
+                }
+                refreshed += 1;
+                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
-            refreshed += 1;
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         HEAP_BEFORE_PARTS[5].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BEFORE_PARTS[6].fetch_add(refreshed, Ordering::Relaxed);

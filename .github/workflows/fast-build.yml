@@ -33,7 +33,7 @@ jobs:
           key: fast-znver3
 
       - name: Unit tests of the layer's own changes (larp-gpu)
-        run: cargo test -p larp-gpu --lib -- table_cache threadcpu every_place_is_counted copy_stream causal_turn record_priority watches_meeting heap_pass_threads
+        run: cargo test -p larp-gpu --lib -- table_cache threadcpu every_place_is_counted copy_stream causal_turn record_priority watches_meeting heap_pass_threads slots_of_entries
 
       - name: Unit tests of the layer's own changes (larp-hle)
         run: "cargo test -p larp-hle --lib -- modules::apu:: modules::waits::"

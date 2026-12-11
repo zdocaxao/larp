@@ -142,6 +142,11 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// A buffer object's copy placed in a heap of ours (`LARP_COPY_PLACED`,
+    /// [`copy_placed_now`]): its first upload writes its whole buffer,
+    /// zeros past `len`, as a placed buffer holds what its piece held
+    /// before where a committed one starts zeroed.
+    padded: bool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2158,6 +2163,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            padded: false,
         }
     }
 
@@ -2255,6 +2261,12 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// The bytes its first upload writes: its whole buffer where it is
+    /// placed (`Shadow::padded`), else `len`.
+    fn first_len(&self) -> u64 {
+        if self.padded { self.len.next_multiple_of(1 << 16) } else { self.len }
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
@@ -2383,13 +2395,38 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        // Placed in a heap of ours: a committed buffer is an allocation of
+        // the kernel's, made in about a millisecond and a half on the
+        // recording thread that first reads the object.
+        let placed = if copy_placed_now() {
+            crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                crate::hostmem::Pool::Copies,
+                size,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        } else {
+            None
+        };
+        let padded = placed.is_some();
+        COPY_PLACED_MADE[usize::from(padded)].fetch_add(1, Ordering::Relaxed);
+        let buffer = match placed {
+            Some(buffer) => {
+                crate::host::note_buffer("unordered access", &buffer, size);
+                buffer
+            }
+            None => host.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.padded = padded;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4140,6 +4177,8 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let len = shadow.len;
+    // A placed copy's first upload writes its whole buffer (`Shadow::padded`).
+    let sent = if matches!(why, Upload::First) { shadow.first_len() } else { len };
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -4189,7 +4228,11 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    if sent > len {
+        // SAFETY: the piece was cut for `sent` bytes (`first_sends`).
+        unsafe { std::ptr::write_bytes(data.add(len as usize), 0, (sent - len) as usize) };
+    }
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: sent, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4834,7 +4877,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(copy.first_len(), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -4903,6 +4946,118 @@ fn note_copy_made(kind: usize, ns: u64, bytes: u64) {
     if ns > 100_000 {
         row[3].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// `LARP_COPY_PLACED=1|ab`: buffer objects' copies placed in heaps of ours
+/// ([`Shadow::uploaded_copy`]); `ab`, by turns, a report line each.
+pub(crate) fn copy_placed_now() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_COPY_PLACED").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok(v) if v.eq_ignore_ascii_case("ab") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            hook_fast_line();
+            tracing::info!(ab = mode == 2, "host copies: LARP_COPY_PLACED, buffer objects' copies placed in heaps of ours");
+        }
+        mode
+    }) {
+        1 => true,
+        2 => COPY_PLACED_ON.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+static COPY_PLACED_ON: AtomicBool = AtomicBool::new(true);
+
+/// Since the last report line: buffer objects' copies made committed and
+/// placed.
+static COPY_PLACED_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `LARP_SPANS_BATCH=1|ab`: the heap pass's spans refreshed under one lock
+/// of the list's ([`refresh_spans`]); `ab`, by turns, two report lines each
+/// (so with `LARP_COPY_PLACED=ab` the four pairs come in turn).
+pub(crate) fn spans_batch_now() -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_SPANS_BATCH").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok(v) if v.eq_ignore_ascii_case("ab") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            hook_fast_line();
+            tracing::info!(ab = mode == 2, "heap pass: LARP_SPANS_BATCH, its spans refreshed under one lock");
+        }
+        mode
+    }) {
+        1 => true,
+        2 => SPANS_BATCH_ON.load(Ordering::Relaxed),
+        _ => false,
+    }
+}
+
+static SPANS_BATCH_ON: AtomicBool = AtomicBool::new(true);
+
+/// Hooks [`fast_line`] at each report line, once for both switches.
+fn hook_fast_line() {
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| crate::threadcpu::on_line_ended(fast_line));
+}
+
+/// The two switches' line: what was in effect for the line that ended,
+/// then the next turn.
+fn fast_line() {
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let n = LINES.fetch_add(1, Ordering::Relaxed);
+    let [committed, placed] = COPY_PLACED_MADE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let copies = copy_placed_now();
+    let spans = spans_batch_now();
+    tracing::info!(
+        "fast switches for the line above: copies {} ({placed} placed, {committed} committed), spans {}",
+        if copies { "placed" } else { "committed" },
+        if spans { "batched" } else { "one by one" },
+    );
+    COPY_PLACED_ON.fetch_xor(true, Ordering::Relaxed);
+    if n % 2 == 1 {
+        SPANS_BATCH_ON.fetch_xor(true, Ordering::Relaxed);
+    }
+}
+
+/// The heap pass's refreshes of its spans for `list` ([`Shadow::refresh`]
+/// each), with the list's lock taken once for the copies it holds and once
+/// for those it brings up to date. Returns how many were refreshed.
+pub(crate) fn refresh_spans(list: &HostList, spans: &[(Arc<Shadow>, u64, u64)], frame: u64) -> u64 {
+    let mut held: Vec<&Arc<Shadow>> = Vec::with_capacity(spans.len());
+    let mut later: Vec<(&Arc<Shadow>, usize, usize, crate::askwhy::Ask)> = Vec::with_capacity(spans.len());
+    let mut refreshed = 0;
+    for (shadow, from, to) in spans {
+        if shadow.unwatched() && !shadow.whole_due(frame) {
+            continue;
+        }
+        refreshed += 1;
+        let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from);
+        if shadow.owned {
+            if cfg!(feature = "diagnostics") {
+                shadow.owned_use(list, *from, to - from, ask);
+                continue;
+            }
+            held.push(shadow);
+            if let Some(object) = &shadow.uploaded
+                && object.lock_open()
+            {
+                let _ = list.note_open_use(object);
+            }
+            continue;
+        }
+        let len = (to - from).min(shadow.start + shadow.len - from);
+        later.push((shadow, *from as usize, len as usize, ask));
+    }
+    list.hold_copies(&held);
+    list.defer_refreshes(&later);
+    refreshed
 }
 
 fn lost(copy: Arc<Shadow>) {

@@ -4729,7 +4729,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::descriptor::host::find_in_list(a, 1)
+                crate::descriptor::host::find_in_list(a, 1).map(Held::Own)
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {

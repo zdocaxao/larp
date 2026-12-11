@@ -489,6 +489,39 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// `LARP_TEX_EARLY=1|ab`: a mip handle change's host texture made by the
+/// thread that detiles its levels (`crate::mips`), where the drain of the
+/// next submission made it (some 50 us each, tens a frame, on the
+/// submitting thread); `ab`, by turns, a report line each.
+pub(crate) fn early_now() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    match *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_TEX_EARLY").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok(v) if v.eq_ignore_ascii_case("ab") => 2,
+            _ => 0,
+        };
+        if mode == 2 {
+            crate::threadcpu::on_line_ended(early_line);
+        }
+        if mode != 0 {
+            tracing::info!(ab = mode == 2, "texture events: LARP_TEX_EARLY, mip changes' textures made where their levels are detiled");
+        }
+        mode
+    }) {
+        1 => true,
+        2 => EARLY_ON.load(Relaxed),
+        _ => false,
+    }
+}
+
+static EARLY_ON: AtomicBool = AtomicBool::new(true);
+
+fn early_line() {
+    let on = EARLY_ON.fetch_xor(true, Relaxed);
+    tracing::info!("texture events: mip changes' textures made {} for the line above (LARP_TEX_EARLY)", if on { "where detiled" } else { "at the drain" });
+}
+
 /// Since the last report line, host textures made for placements by who
 /// needed them first ([`Maker`]): how many, nanoseconds making them, those
 /// over 100 us.

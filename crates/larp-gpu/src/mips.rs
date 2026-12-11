@@ -1385,6 +1385,12 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // The change's texture made here, on the thread that landed the
+        // bytes, where the drain of the submission would make it
+        // (`crate::texevents::early_now`).
+        if crate::texevents::early_now() {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }

@@ -2386,6 +2386,29 @@ fn heap_pass_line() {
         ms(slow_ns_all),
         ms(slow_lock_ns),
     );
+    let kinds: Vec<String> = crate::descriptor::host::MAKE_KINDS
+        .iter()
+        .zip(crate::descriptor::host::MAKE_KIND_NAMES)
+        .filter_map(|(k, name)| {
+            let [n, ns, slow, slow_ns] = k.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            (n > 0).then(|| format!("{name} {n} ({:.1} ms; {slow} over 20 us, {:.1} ms)", ms(ns), ms(slow_ns)))
+        })
+        .collect();
+    let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Ordering::Relaxed)).collect();
+    static MADE_BEFORE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let mut before = MADE_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    let since: Vec<u64> = made.iter().zip(before.iter().chain(std::iter::repeat(&0))).map(|(a, b)| a - b).collect();
+    *before = made;
+    tracing::info!(
+        "draws' makes by kind since the line above: {}; host buffers made since: upload {} ({:.1} MB), shared {} ({:.1} MB), card {} ({:.1} MB)",
+        kinds.join(", "),
+        since[0],
+        since[1] as f64 / 1e6,
+        since[2],
+        since[3] as f64 / 1e6,
+        since[4],
+        since[5] as f64 / 1e6,
+    );
     let looked = (no_view + viewed).max(1);
     tracing::info!(
         "heap pass looks on one thread: {:.2} us a slot making its host view ({:.0}% of that in makings over 20 us), {:.2} us finding its copy; {} of {} slots with a view",

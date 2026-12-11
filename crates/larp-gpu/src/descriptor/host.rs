@@ -1972,8 +1972,16 @@ impl HostHeap {
                 let made_at = timed.then(std::time::Instant::now);
                 let made = make(&view, self.cpu(index));
                 if let Some(at) = made_at {
-                    MAKE_PARTS[1].fetch_add(at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let ns = at.elapsed().as_nanos() as u64;
+                    MAKE_PARTS[1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
                     MAKE_PARTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let kind = make_kind(&view);
+                    MAKE_KINDS[kind][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    MAKE_KINDS[kind][1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    if ns > 20_000 {
+                        MAKE_KINDS[kind][2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        MAKE_KINDS[kind][3].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 made
             };
@@ -2332,6 +2340,27 @@ pub(crate) static MAKE_TIMED: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// already), makings over 20 us, and their nanoseconds waiting for the lock
 /// and in all.
 pub(crate) static MAKE_PARTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// The kinds of view a draw's `make` is timed by ([`MAKE_KINDS`]).
+pub(crate) const MAKE_KIND_NAMES: [&str; 7] =
+    ["constant", "shader view of an object", "unordered view of an object", "placed buffer", "placed texture", "placed unordered", "other"];
+
+/// Since the last report line, by [`MAKE_KIND_NAMES`]: draws' `make`s,
+/// their nanoseconds, those over 20 us and their nanoseconds.
+pub(crate) static MAKE_KINDS: [[std::sync::atomic::AtomicU64; 4]; 7] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 7];
+
+fn make_kind(view: &View) -> usize {
+    match view {
+        View::Constant(..) => 0,
+        View::Shader(..) => 1,
+        View::Unordered(..) => 2,
+        View::Placed(false, resource, _) if resource[0] == 1 => 3,
+        View::Placed(false, ..) => 4,
+        View::Placed(true, ..) => 5,
+        _ => 6,
+    }
+}
 
 /// Times one draw's making from before its lock to its end.
 struct MakeTiming {

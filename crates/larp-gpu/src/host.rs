@@ -11366,6 +11366,9 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        // The heap pass of the lists' frame, where its own thread runs it
+        // (`crate::draw::heap_pass_ready`): done, and its spans refreshed.
+        crate::draw::heap_pass_ready(runs);
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -12505,6 +12508,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        crate::draw::heap_pass_forget(self.id());
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();

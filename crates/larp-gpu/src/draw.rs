@@ -2365,8 +2365,24 @@ fn heap_pass_threads(slots: usize) -> Option<usize> {
     (n >= 2 && slots >= 512).then_some(n)
 }
 
+/// Since the last report line, of the heap pass's looks on one thread:
+/// nanoseconds making the slot's host view (`HostHeap::mirror`), finding
+/// the copy it reads, the slots with no view and with one, and the
+/// nanoseconds of the makings over 20 µs.
+static LOOK_PARTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 fn heap_pass_line() {
     let [before, looks, spans, slots, passes] = HEAP_PASS_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [mirror_ns, copy_ns, no_view, viewed, slow_ns] = LOOK_PARTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let looked = (no_view + viewed).max(1);
+    tracing::info!(
+        "heap pass looks on one thread: {:.2} us a slot making its host view ({:.0}% of that in makings over 20 us), {:.2} us finding its copy; {} of {} slots with a view",
+        mirror_ns as f64 / 1e3 / looked as f64,
+        slow_ns as f64 * 100.0 / mirror_ns.max(1) as f64,
+        copy_ns as f64 / 1e3 / looked as f64,
+        viewed,
+        no_view + viewed,
+    );
     let ab = std::env::var("LARP_HEAP_PASS_THREADS").is_ok_and(|v| v.trim().starts_with("ab"));
     let split = if ab { HEAP_PASS_SPLIT_NOW.fetch_xor(true, Ordering::Relaxed) } else { heap_pass_mode() >= 2 };
     let each = |ns: u64| ns as f64 / 1e6 / passes.max(1) as f64;
@@ -4623,8 +4639,12 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+            let look_began = std::time::Instant::now();
             let handle = heap.handle(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let mirrored = look_began.elapsed().as_nanos() as u64;
+            LOOK_PARTS[0].fetch_add(mirrored, Ordering::Relaxed);
+            LOOK_PARTS[2 + usize::from(view.is_some())].fetch_add(1, Ordering::Relaxed);
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4657,6 +4677,10 @@ impl State {
                 }
                 _ => None,
             };
+            LOOK_PARTS[1].fetch_add(look_began.elapsed().as_nanos() as u64 - mirrored, Ordering::Relaxed);
+            if mirrored > 20_000 {
+                LOOK_PARTS[4].fetch_add(mirrored, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = picks.slots.get(&index)

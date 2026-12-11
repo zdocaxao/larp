@@ -2398,8 +2398,8 @@ static PASS_WHOLE: Mutex<()> = Mutex::new(());
 
 /// `LARP_PASS_ASYNC=1|ab`: the heap pass on a thread of its own
 /// ([`pass_send`]) while the list that asked for it records on; the lists
-/// of its frame wait for it at their submission ([`heap_pass_ready`]),
-/// where the list that asked brings its spans up to date. `ab`: that and
+/// that asked for it waits for it at its submission ([`heap_pass_ready`]),
+/// and brings its spans up to date there. `ab`: that and
 /// the pass on the recording thread by turns, a report line each.
 fn pass_async_now() -> bool {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -2423,10 +2423,8 @@ fn pass_async_now() -> bool {
 
 static PASS_ASYNC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// The number of the last pass sent to the thread, and of the one claimed
-/// last (the lists that find the frame's pass claimed wait for it).
+/// The number of the last pass sent to the thread.
 static PASS_ISSUED: AtomicU64 = AtomicU64::new(0);
-static PASS_CURRENT: AtomicU64 = AtomicU64::new(0);
 /// The number of the last pass the thread finished, and its signal.
 static PASS_DONE: Mutex<u64> = Mutex::new(0);
 static PASS_DONE_SAID: std::sync::Condvar = std::sync::Condvar::new();
@@ -5209,12 +5207,12 @@ impl State {
         // `LARP_PASS_ASYNC`: the pass on its own thread ([`pass_thread`]),
         // the lists of its frame submitted once it is done.
         if pass_async_now() {
+            // A list that finds the frame's pass claimed goes on, as with
+            // the pass on the recording thread of the list that claimed it.
             let Some(stamp) = HeapPass::claim(&PASS_CLAIMED, frame) else {
-                pass_note_waiter(list.id(), PASS_CURRENT.load(Ordering::Acquire), false);
                 return Some(gpu);
             };
             let seq = PASS_ISSUED.fetch_add(1, Ordering::AcqRel) + 1;
-            PASS_CURRENT.store(seq, Ordering::Release);
             pass_note_waiter(list.id(), seq, true);
             pass_send(PassJob { heap: std::ptr::from_ref(heap) as usize, frame, stamp, seq });
             return Some(gpu);

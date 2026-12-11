@@ -2396,9 +2396,10 @@ fn heap_pass_line() {
         .collect();
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Ordering::Relaxed)).collect();
     static MADE_BEFORE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-    let mut before = MADE_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
-    let since: Vec<u64> = made.iter().zip(before.iter().chain(std::iter::repeat(&0))).map(|(a, b)| a - b).collect();
-    *before = made;
+    let mut made_before = MADE_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    let since: Vec<u64> = made.iter().zip(made_before.iter().chain(std::iter::repeat(&0))).map(|(a, b)| a - b).collect();
+    *made_before = made;
+    drop(made_before);
     tracing::info!(
         "draws' makes by kind since the line above: {}; host buffers made since: upload {} ({:.1} MB), shared {} ({:.1} MB), card {} ({:.1} MB)",
         kinds.join(", "),

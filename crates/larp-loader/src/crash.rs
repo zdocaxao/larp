@@ -8,7 +8,8 @@
 //! exception too), is reported from the unhandled-exception filter
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
-//! often states the reason. Panics of ours go to the crash log too.
+//! often states the reason, and a memory dump is written beside the log
+//! (`crash_dump`). Panics of ours go to the crash log too.
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -35,27 +36,47 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
+/// Also makes the thread that writes a crash's memory dump next to it
+/// ([`crate::crash_dump::prepare`]).
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Some(folder) = file.parent() {
+        crate::crash_dump::prepare(folder);
+    }
     if LOG.set(file).is_ok() {
-        let print = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            print(info);
-            append_to_log(&format!(
-                "larp: panic on thread {:?}: {info}\n{}",
-                std::thread::current().name().unwrap_or("?"),
+        std::panic::set_hook(Box::new(|info| {
+            let name = std::thread::current().name().unwrap_or("?").to_owned();
+            let backtrace = std::backtrace::Backtrace::capture();
+            let mut report = format!(
+                "larp: panic on thread {name:?}: {info}\n{}",
                 title_output()
-            ));
+            );
+            let mut stderr = format!("thread '{name}' {info}");
+            if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+                report.push_str(&format!("\n{backtrace}"));
+                stderr.push_str(&format!("\n{backtrace}"));
+            }
+            // Preserve the crash report even when stderr is full or closed.
+            append_to_log(&report);
+            stderr.push('\n');
+            write_stderr_best_effort(&stderr);
         }));
     }
 }
 
+fn write_best_effort(writer: &mut impl std::io::Write, text: &str) {
+    let _ = std::io::Write::write_all(writer, text.as_bytes());
+}
+
+fn write_stderr_best_effort(text: &str) {
+    write_best_effort(&mut std::io::stderr().lock(), text);
+}
+
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and best-effort prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
-    eprint!("{text}");
+    let text = format!("{text}\r\n{}", title_output());
     append_to_log(&text);
+    write_stderr_best_effort(&text);
 }
 
 fn append_to_log(text: &str) {
@@ -427,6 +448,23 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: as above.
+    unsafe { dump(info) };
+}
+
+/// Writes a memory dump next to the crash log (`LARP_CRASH_DUMP`, see
+/// [`crate::crash_dump`]) and says where, on the console and in the log.
+///
+/// # Safety
+/// See [`report_unhandled`].
+unsafe fn dump(info: *const EXCEPTION_POINTERS) {
+    // SAFETY: forwarded from the caller.
+    let line = match unsafe { crate::crash_dump::write(info) } {
+        Ok((path, size)) => format!("larp: memory dump written: {} ({} MB)", path.display(), size >> 20),
+        Err(why) => format!("larp: no memory dump: {why}"),
+    };
+    eprintln!("{line}");
+    append_to_log(&line);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -1578,5 +1616,35 @@ mod path_name_tests {
         assert_eq!(path_name(&buf, 300).len(), 260);
         assert_eq!(path_name(&buf, 260).len(), 260);
         assert_eq!(path_name(&buf, 0).len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod stderr_tests {
+    use super::write_best_effort;
+
+    struct FullDisk {
+        attempted: bool,
+    }
+
+    impl std::io::Write for FullDisk {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            self.attempted = true;
+            Err(std::io::Error::other("disk full"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stderr_write_failure_is_ignored() {
+        let mut writer = FullDisk { attempted: false };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_best_effort(&mut writer, "panic report\n");
+        }));
+        assert!(result.is_ok(), "a failed stderr write must not panic");
+        assert!(writer.attempted, "the failing writer must be exercised");
     }
 }

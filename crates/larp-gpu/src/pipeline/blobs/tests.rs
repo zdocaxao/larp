@@ -481,6 +481,19 @@ fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
     assert_eq!(retained_cap(Some("0")), 0);
     assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
+    // Past `u64` megabytes: saturates to `u64::MAX` like the valid huge
+    // value above (effectively unbounded), not the default a failed
+    // `u64` parse gave.
+    let over_u64_mb = (u128::from(u64::MAX) + 1).to_string();
+    assert_eq!(retained_cap(Some(&over_u64_mb)), u64::MAX);
+    // Past `u128::MAX`: still a positive overflow, so it saturates to
+    // `u64::MAX` bytes instead of reading as the default (`u128::MAX + 1`).
+    assert_eq!(retained_cap(Some(&u128::MAX.to_string())), u64::MAX);
+    assert_eq!(
+        retained_cap(Some("340282366920938463463374607431768211456")),
+        u64::MAX
+    );
+    assert_eq!(retained_cap(Some("-1")), RETAINED_MB_DEFAULT << 20);
 }
 
 #[test]
@@ -491,6 +504,22 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+}
+
+#[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
+    // last call reads `payload`, a static of `payload.len()` bytes.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        // The first length over the bound: the bound is `isize::MAX`, not anything above it.
+        assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
 }
 
 #[test]
@@ -517,9 +546,9 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (before_from_blob, before_compiled) = in_play_counts();
 
     // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     // The kept blob: created from it.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
 
     let (from_blob, compiled) = in_play_counts();
@@ -528,8 +557,41 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     assert!(compiled.total_ms >= before_compiled.total_ms);
     assert!(from_blob.total_ms >= before_from_blob.total_ms);
 
-    // Outside `in_play` a creation is not counted.
+    // Nobody waited for it: not counted, inside `in_play` or outside.
+    in_play(|| false, || driver.request(&store, BLOB_A, false));
     driver.request(&store, BLOB_A, false);
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+
+    // A title thread started waiting while the creation was under way (a
+    // worker in the driver's call): asked after it, so counted.
+    let waited = std::cell::Cell::new(false);
+    in_play(
+        || waited.get(),
+        || {
+            let made = driver.request(&store, BLOB_A, false);
+            waited.set(true);
+            made
+        },
+    );
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    let (after_from_blob, after_compiled) = in_play_counts();
+    assert_eq!(after_from_blob.n, from_blob.n + 1);
+    assert_eq!(after_compiled.n, compiled.n);
+}
+
+/// Pins a blob's name on disk, root signature and static sampler places
+/// included: a change renames every cached pipeline, compiled once more.
+#[test]
+fn a_blob_name_is_its_parts_hashed() {
+    let root = b"serialized root signature";
+    let places = [
+        b"sampler places".as_slice(),
+        &3u32.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
+    let places = super::super::samplers::Places::of(places);
+    let name = name("compute", root, &places, &[b"dxil"], "state");
+    assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
 }

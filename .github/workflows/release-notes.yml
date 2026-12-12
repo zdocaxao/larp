@@ -1,0 +1,30 @@
+name: Release notes
+
+# A release body with a character XML 1.0 forbids breaks the releases.atom
+# feed (#4971). This run fails on one, with its line and column, so the
+# release can be edited: it finds a bad body after it is published, it does
+# not keep it out of the feed. It only reads the body. A release event runs
+# the workflow of the tagged commit, so releases tagged before this file
+# reached their branch are not checked (check those by hand, see
+# tools/markdown-xml/README.md).
+on:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  xml-safe:
+    name: Release notes have no XML-forbidden characters
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: tools/markdown-xml
+          persist-credentials: false
+
+      - name: Check the release body
+        env:
+          BODY: ${{ github.event.release.body }}
+        run: printf '%s' "$BODY" | python3 tools/markdown-xml/check_markdown_xml.py -

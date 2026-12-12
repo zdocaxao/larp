@@ -819,7 +819,123 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod range_allocator_tests {
-    use super::RETAIL_BUILD;
+    use super::{ALLOCATOR_LOCK, ALLOCATOR_LOCK_OBJECT, ALLOCATOR_UNLOCK, RANGE_LOGGED, RETAIL_BUILD, SLOT_ENSURE_ORIGINAL, slot_ensure_locked};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    static LOCK_TIMEOUT: AtomicBool = AtomicBool::new(false);
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static CONTENDED: AtomicBool = AtomicBool::new(false);
+    static UNLOCKED_ENTRY: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct RestoreCallbacks {
+        original: usize,
+        lock: usize,
+        unlock: usize,
+        object: usize,
+        logged: bool,
+    }
+
+    impl Drop for RestoreCallbacks {
+        fn drop(&mut self) {
+            SLOT_ENSURE_ORIGINAL.store(self.original, Ordering::Release);
+            ALLOCATOR_LOCK.store(self.lock, Ordering::Release);
+            ALLOCATOR_UNLOCK.store(self.unlock, Ordering::Release);
+            ALLOCATOR_LOCK_OBJECT.store(self.object, Ordering::Release);
+            RANGE_LOGGED.store(self.logged, Ordering::Release);
+        }
+    }
+
+    unsafe extern "system" fn test_lock(_: usize) {
+        LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while LOCKED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            if std::time::Instant::now() >= deadline {
+                LOCK_TIMEOUT.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::yield_now();
+        }
+        LOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn test_unlock(_: usize) {
+        UNLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        LOCKED.store(false, Ordering::Release);
+    }
+
+    unsafe extern "system" fn test_slot_ensure(_: usize, size: u32, slot: usize) -> usize {
+        if !LOCKED.load(Ordering::Acquire) {
+            UNLOCKED_ENTRY.store(true, Ordering::Relaxed);
+        }
+        if ACTIVE.fetch_add(1, Ordering::SeqCst) != 0 {
+            OVERLAPS.fetch_add(1, Ordering::SeqCst);
+        }
+        ENTERED.store(true, Ordering::Release);
+        let old = SLOT_VALUE.load(Ordering::Relaxed);
+        // Keep the first call inside the original until the second worker
+        // has reached the lock callback, so this is actual lock contention.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        if old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) >= 2 {
+            CONTENDED.store(true, Ordering::Relaxed);
+        }
+        SLOT_VALUE.store(old + size as usize, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        slot
+    }
+
+    #[test]
+    fn two_workers_updating_one_slot_enter_the_original_one_at_a_time() {
+        LOCKED.store(false, Ordering::Relaxed);
+        LOCK_TIMEOUT.store(false, Ordering::Relaxed);
+        ENTERED.store(false, Ordering::Relaxed);
+        CONTENDED.store(false, Ordering::Relaxed);
+        UNLOCKED_ENTRY.store(false, Ordering::Relaxed);
+        ACTIVE.store(0, Ordering::Relaxed);
+        OVERLAPS.store(0, Ordering::Relaxed);
+        SLOT_VALUE.store(0, Ordering::Relaxed);
+        LOCK_CALLS.store(0, Ordering::Relaxed);
+        LOCK_ATTEMPTS.store(0, Ordering::Relaxed);
+        UNLOCK_CALLS.store(0, Ordering::Relaxed);
+        let _restore = RestoreCallbacks {
+            original: SLOT_ENSURE_ORIGINAL.swap(test_slot_ensure as usize, Ordering::AcqRel),
+            lock: ALLOCATOR_LOCK.swap(test_lock as usize, Ordering::AcqRel),
+            unlock: ALLOCATOR_UNLOCK.swap(test_unlock as usize, Ordering::AcqRel),
+            object: ALLOCATOR_LOCK_OBJECT.swap(1, Ordering::AcqRel),
+            logged: RANGE_LOGGED.swap(true, Ordering::AcqRel),
+        };
+
+        let (first, second, did_enter) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let did_enter = ENTERED.load(Ordering::Acquire);
+            let second = did_enter.then(|| scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) }));
+            (first.join(), second.map(|worker| worker.join()), did_enter)
+        });
+        assert!(did_enter, "first worker did not reach the original");
+        assert_eq!(first.unwrap(), 7);
+        assert_eq!(second.unwrap().unwrap(), 7);
+        assert_eq!(LOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(LOCK_ATTEMPTS.load(Ordering::Relaxed), 2);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert!(!LOCK_TIMEOUT.load(Ordering::Relaxed));
+        assert!(CONTENDED.load(Ordering::Relaxed));
+        assert!(!UNLOCKED_ENTRY.load(Ordering::Relaxed));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), 0);
+        assert_eq!(SLOT_VALUE.load(Ordering::Relaxed), 2);
+    }
 
     fn range_allocator() -> larp_game::hooks::RangeAllocator {
         larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
@@ -861,6 +977,771 @@ mod range_allocator_tests {
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
         assert_eq!(r.head_b - r.head_a, 2);
+    }
+}
+
+// Budget the verified pusher's 0x20 argument plus the 0x10 record header.
+// This assumes a payload length. If it already includes the header, the
+// guard triggers 16 bytes early. The walker uses each stored size instead.
+const RECORD_SET_PUSH_BYTES: u32 = 0x20 + 0x10;
+const RECORD_SET_NEAR: u32 = 0xFF00;
+const RECORD_SET_KEEP: u32 = 0x8000;
+const RECORD_SET_LOG_LIMIT: u64 = 16;
+
+static RECORD_SET_KILL: AtomicUsize = AtomicUsize::new(0);
+static RECORD_SET_COMPACT: AtomicUsize = AtomicUsize::new(0);
+static RECORD_SET_INTERVENTIONS: AtomicU64 = AtomicU64::new(0);
+static RECORD_SET_BROKEN_SETS: AtomicU64 = AtomicU64::new(0);
+static RECORD_SET_AFTER_BAD: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static RECORD_SET_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn record_set_guard_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+// A helper visiting A can push B. Serialize all visits so that recursive
+// entry already holds the only callback lock and cannot race a visit to B.
+// This does not lock the original push or other accesses by the title.
+static RECORD_SET_VISIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// Never evict an address, even on reuse. None in an occupied slot means shared
+// for the rest of the process. If all 64 candidate slots are occupied, the
+// address stays ineligible because no slot can ever become vacant again.
+fn record_set_owned(set: u64) -> bool {
+    use std::{sync::Mutex, thread};
+
+    type Slot = Option<(u64, Option<thread::ThreadId>)>;
+    const CAPACITY: usize = 4096;
+    static OWNERS: Mutex<[Slot; CAPACITY]> = Mutex::new([None; CAPACITY]);
+
+    let current = Some(thread::current().id());
+    let Ok(mut slots) = OWNERS.lock() else { return false };
+    let start = (set >> 3) as usize % CAPACITY;
+    let (left, right) = slots.split_at_mut(start);
+    for slot in right.iter_mut().chain(left).take(64) {
+        match slot {
+            None => {
+                *slot = Some((set, current));
+                return true;
+            }
+            Some((address, owner)) if *address == set => {
+                if *owner != current {
+                    *owner = None;
+                }
+                return owner.is_some();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn with_record_set_lock(set: u64, visit: impl FnOnce()) {
+    // Even a recursive push can reveal a second producer. Never hold the
+    // ownership table across a callback lock or a call into the title.
+    let owned = record_set_owned(set);
+    match RECORD_SET_BUSY.try_with(|b| b.replace(true)) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(_) => {
+            // Without TLS we cannot visit, but must still drain any active visit.
+            drop(RECORD_SET_VISIT.lock());
+            return;
+        }
+    }
+    struct BusyGuard;
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            let _ = RECORD_SET_BUSY.try_with(|b| b.set(false));
+        }
+    }
+    let _busy = BusyGuard;
+    if let Ok(_guard) = RECORD_SET_VISIT.lock() {
+        // A shared set must still wait for an in-flight callback before
+        // returning to the original push. Recheck after waiting.
+        if owned && record_set_owned(set) {
+            visit();
+        }
+    }
+}
+
+// Assumed Windows x64 signatures are kill(record) and compact(set), with
+// the single address in RCX. Prologue checks identify sites, not their ABI.
+type RecordSetFn = unsafe extern "system" fn(u64);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RecordSetHead {
+    base: u64,
+    count: u16,
+    used: u16,
+    cap: u16,
+    flags: u16,
+}
+
+fn record_set_head_from(b: &[u8; 0x30]) -> RecordSetHead {
+    RecordSetHead {
+        base: u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8])),
+        count: u16::from_le_bytes([b[0x24], b[0x25]]),
+        used: u16::from_le_bytes([b[0x26], b[0x27]]),
+        cap: u16::from_le_bytes([b[0x28], b[0x29]]),
+        flags: u16::from_le_bytes([b[0x2A], b[0x2B]]),
+    }
+}
+
+/// Walks the records of `h` from newest (`base + cap - used`) to oldest:
+/// `(address, size, type)`; `None` if the header or chain is inconsistent.
+fn walk_record_set(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> Option<Vec<(u64, u8, u8)>> {
+    if h.cap == 0
+        || h.used > h.cap
+        || h.base < (1 << 16)
+        || h.base >= (1 << 47)
+        || u32::from(h.count) * 0x10 > u32::from(h.used)
+    {
+        return None;
+    }
+    let end = h.base + u64::from(h.cap);
+    let mut pos = end - u64::from(h.used);
+    let mut recs = Vec::with_capacity(usize::from(h.count));
+    for _ in 0..h.count {
+        if pos + 0x10 > end {
+            return None;
+        }
+        let r = rd(pos);
+        let (size, ty) = (r[0xE], r[0xF]);
+        if size < 0x10 || ty > 0x24 || pos + u64::from(size) > end {
+            return None;
+        }
+        recs.push((pos, size, ty));
+        pos += u64::from(size);
+    }
+    (pos == end).then_some(recs)
+}
+
+/// The type of record the hooked pusher writes: the only type the guard kills.
+const RECORD_SET_OWN_TYPE: u8 = 0x1a;
+
+/// Chooses the oldest live type-`0x1a` records to kill so remaining live bytes
+/// are at most `keep`. Live records of other types belong to other systems:
+/// they are counted as kept and never killed. Returns the kill list and the
+/// live bytes left after it.
+fn oldest_live_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
+    let mut live: u32 = recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum();
+    let mut kill = Vec::new();
+    for &(at, size, ty) in recs.iter().rev() {
+        if live <= keep {
+            break;
+        }
+        if ty == RECORD_SET_OWN_TYPE {
+            kill.push(at);
+            live -= u32::from(size);
+        }
+    }
+    (kill, live)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecordSetTrimPlan {
+    Broken,
+    /// Kill these records (possibly none), then compact the set.
+    Trim(Vec<u64>),
+}
+
+/// What to do with a set whose `used` is near the 16-bit limit. Dead records
+/// still count in `used` until the set is compacted, so the set is always
+/// compacted; records are killed only when the live bytes alone would not
+/// leave room for the push.
+fn plan_record_set_trim(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> RecordSetTrimPlan {
+    let Some(recs) = walk_record_set(h, rd) else {
+        return RecordSetTrimPlan::Broken;
+    };
+    let live: u32 = recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum();
+    if live + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
+        return RecordSetTrimPlan::Trim(Vec::new());
+    }
+    // If other owners alone exceed the low-water mark, make just enough
+    // room for the push. When even the safety margin is unreachable, keep
+    // all eligible records that still fit under the last aligned capacity.
+    let other: u32 = recs.iter()
+        .filter(|r| r.2 != 0 && r.2 != RECORD_SET_OWN_TYPE)
+        .map(|r| u32::from(r.1))
+        .sum();
+    let target = if other <= RECORD_SET_KEEP {
+        RECORD_SET_KEEP
+    } else if other + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
+        RECORD_SET_NEAR - RECORD_SET_PUSH_BYTES
+    } else {
+        0xFFE0 - RECORD_SET_PUSH_BYTES
+    };
+    RecordSetTrimPlan::Trim(oldest_live_to_kill(&recs, target).0)
+}
+
+/// Compares every expected instruction sequence against the mapped image at `base`
+/// (`image_size` bytes), returning descriptions of any out-of-bounds or mismatched sites.
+///
+/// # Safety
+/// `base..base + image_size` must be readable mapped image memory.
+unsafe fn verify_image_bytes(base: usize, image_size: usize, checks: &[(usize, &[u8], &str)]) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for &(rva, want, label) in checks {
+        if rva.checked_add(want.len()).is_none_or(|end| end > image_size) {
+            mismatches.push(format!("{rva:#x} ({label}): outside image ({image_size:#x} bytes)"));
+            continue;
+        }
+        let Some(addr) = base.checked_add(rva) else {
+            mismatches.push(format!("{rva:#x} ({label}): address overflow"));
+            continue;
+        };
+        // SAFETY: bounds checked above against `image_size`; caller guarantees mapped image.
+        let got = unsafe { std::slice::from_raw_parts(addr as *const u8, want.len()) };
+        if got != want {
+            mismatches.push(format!("{rva:#x} ({label}): got {got:02x?}, expected {want:02x?}"));
+        }
+    }
+    mismatches
+}
+
+/// Cold path when a push would cross the safety margin. An entry hook
+/// cannot cancel the push. If other types alone fill the set, even compacting
+/// and dropping every eligible record may leave the capacity at risk of wrap.
+///
+/// # Safety
+/// `c` must be a valid record-set header currently being pushed into on this thread.
+#[cold]
+#[inline(never)]
+unsafe fn handle_near_record_set_overflow(c: u64) {
+    let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: caller guarantees `c` is a valid record-set header on this thread.
+        let before = record_set_head_from(&unsafe { std::ptr::read_volatile(c as *const [u8; 0x30]) });
+        if u32::from(before.used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
+            return None;
+        }
+        // SAFETY: `walk_record_set` bounds every read inside `[before.base, before.base + before.cap)`.
+        match plan_record_set_trim(&before, |at| unsafe { std::ptr::read_volatile(at as *const [u8; 16]) }) {
+            RecordSetTrimPlan::Broken => {
+                let n = RECORD_SET_BROKEN_SETS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= RECORD_SET_LOG_LIMIT {
+                    tracing::warn!(
+                        set = format_args!("{c:#x}"),
+                        count = before.count,
+                        used = format_args!("{:#x}", before.used),
+                        cap = format_args!("{:#x}", before.cap),
+                        flags = format_args!("{:#x}", before.flags),
+                        "record-set guard: set near 16-bit limit has an inconsistent walk; skipping trim ({n})"
+                    );
+                }
+                None
+            }
+            RecordSetTrimPlan::Trim(kill) => Some((kill, before)),
+        }
+    }));
+
+    let Some((kill, before)) = (match planned {
+        Ok(plan) => plan,
+        Err(_) => {
+            tracing::error!(
+                set = format_args!("{c:#x}"),
+                "record-set guard: panic while inspecting set; skipping intervention"
+            );
+            return;
+        }
+    }) else {
+        return;
+    };
+
+    let (kill_addr, compact_addr) = (
+        RECORD_SET_KILL.load(Ordering::Acquire),
+        RECORD_SET_COMPACT.load(Ordering::Acquire),
+    );
+    if kill_addr == 0 || compact_addr == 0 {
+        return;
+    }
+
+    // SAFETY: `kill_addr` and `compact_addr` were verified against the known image before installing.
+    let (kill_fn, compact_fn) = unsafe {
+        (
+            std::mem::transmute::<usize, RecordSetFn>(kill_addr),
+            std::mem::transmute::<usize, RecordSetFn>(compact_addr),
+        )
+    };
+    // Call the title's own kill/compact helpers outside `catch_unwind` so no unwind crosses title frames.
+    for &at in &kill {
+        // SAFETY: `at` is a live record address inside this set validated by `walk_record_set`.
+        unsafe { kill_fn(at) };
+    }
+    // SAFETY: `c` is the set being pushed on this thread.
+    unsafe { compact_fn(c) };
+
+    let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `c` remains valid on this thread after compaction.
+        let after = record_set_head_from(&unsafe { std::ptr::read_volatile(c as *const [u8; 0x30]) });
+        // SAFETY: `walk_record_set` bounds every read inside `[after.base, after.base + after.cap)`.
+        let ok = walk_record_set(&after, |at| unsafe { std::ptr::read_volatile(at as *const [u8; 16]) }).is_some()
+            && u32::from(after.used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR;
+        if !ok {
+            RECORD_SET_AFTER_BAD.fetch_add(1, Ordering::Relaxed);
+        }
+        let n = RECORD_SET_INTERVENTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= RECORD_SET_LOG_LIMIT || n.is_power_of_two() || !ok {
+            tracing::warn!(
+                set = format_args!("{c:#x}"),
+                dropped = kill.len(),
+                before_count = before.count,
+                before_used = format_args!("{:#x}", before.used),
+                before_cap = format_args!("{:#x}", before.cap),
+                before_flags = format_args!("{:#x}", before.flags),
+                after_count = after.count,
+                after_used = format_args!("{:#x}", after.used),
+                after_cap = format_args!("{:#x}", after.cap),
+                ok,
+                interventions = n,
+                "record-set guard: compacted before push; {}", if ok {
+                    "safety margin restored"
+                } else {
+                    "verification failed or margin exhausted; push proceeds and capacity may wrap"
+                }
+            );
+        }
+    }));
+    if verified.is_err() {
+        tracing::error!(
+            set = format_args!("{c:#x}"),
+            "record-set guard: panic while verifying set after compact"
+        );
+    }
+}
+
+/// Entry hook on the title's type-`0x1a` record pusher (`rcx` = record set).
+unsafe extern "C" fn record_set_pusher_entry(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: `larp_loader::callhook` passes a valid pointer to the saved registers.
+    let c = unsafe { (*regs).rcx };
+    if c == 0 || c & 7 != 0 || c >= 1 << 47 {
+        return;
+    }
+    with_record_set_lock(c, || {
+        // SAFETY: the supported pusher must supply a live set with u16 used at +0x26.
+        let used = unsafe { ((c + 0x26) as *const u16).read_volatile() };
+        if u32::from(used) + RECORD_SET_PUSH_BYTES > RECORD_SET_NEAR {
+            // SAFETY: the same set must remain valid throughout the callback.
+            unsafe { handle_near_record_set_overflow(c) };
+        }
+    });
+}
+
+/// Installs the 16-bit record-set overflow guard for known builds
+/// (`larp_game::hooks::RecordSetGuard`).
+///
+/// The title's `reserve/grow` computes the new capacity in 32 bits but
+/// truncates it into a 16-bit `cap` field (`+0x4DA2EB0`), so once live
+/// records pass `0xFFE0` bytes the capacity wraps and pushes corrupt memory
+/// below the buffer. Type-`0x1a` records are never deduplicated by compaction,
+/// so long sessions accumulate them until wrap. After verifying all relied-on
+/// instruction sites against `base..base + image_size`, this places an entry
+/// hook on the type-`0x1a` pusher that drops the oldest live records and
+/// compacts the set whenever a push would cross `0xFF00` live bytes.
+///
+/// Ported from GIMZZY larp V4 (`crates/larp-hle/src/recguard.rs`,
+/// GPL-3.0-or-later). Call before the title runs.
+pub fn record_set_guard(blake3_hex: &str, base: usize, image_size: usize) {
+    const WITHOUT: &str = "long-session type-0x1a record-set 16-bit capacity wrap is not guarded";
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.record_set_guard.as_ref()) else {
+        tracing::warn!("hook: none for this build (record-set guard): {WITHOUT}");
+        return;
+    };
+    // SAFETY: `base` is the mapped title image of `image_size` bytes from `LoadedImage`.
+    let mismatches = unsafe { verify_image_bytes(base, image_size, r.checks) };
+    if !mismatches.is_empty() {
+        tracing::warn!(
+            mismatches = %mismatches.join("; "),
+            "hook: record-set guard byte checks failed; nothing placed ({WITHOUT})"
+        );
+        return;
+    }
+    RECORD_SET_KILL.store(base + r.kill, Ordering::Release);
+    RECORD_SET_COMPACT.store(base + r.compact, Ordering::Release);
+    let f = &r.pusher;
+    // SAFETY: `base` is the verified mapped image matching `blake3_hex`, all relied-on
+    // instruction sites matched above, `f.entry` is whole position-independent instructions
+    // (9 bytes), and no title thread runs yet.
+    match unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, record_set_pusher_entry) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            checks = r.checks.len(),
+            kill = format_args!("{:#x}", r.kill),
+            compact = format_args!("{:#x}", r.compact),
+            "hook: type-0x1a record-set 16-bit overflow guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: type-0x1a record-set guard at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod record_set_guard_tests {
+    #[test]
+    fn requires_explicit_opt_in() {
+        assert!(!super::record_set_guard_enabled(None));
+        for value in ["", "0", "true", " 1", "2"] {
+            assert!(!super::record_set_guard_enabled(Some(value.as_ref())));
+        }
+        assert!(super::record_set_guard_enabled(Some("1".as_ref())));
+    }
+
+    #[test]
+    fn second_thread_permanently_disables_intervention_for_only_that_set() {
+        use super::{RECORD_SET_VISIT, with_record_set_lock};
+        use std::sync::{TryLockError, mpsc};
+
+        const SET: u64 = 0x1238;
+        const COLLISION: u64 = SET + 4096 * 8;
+        let mut visits = 0;
+        with_record_set_lock(SET, || visits += 1);
+        let (ready, waiting) = mpsc::channel();
+        let mut worker = None;
+        with_record_set_lock(SET, || {
+            visits += 1;
+            with_record_set_lock(SET, || panic!("recursive entry"));
+            worker = Some(std::thread::spawn(move || {
+                assert!(matches!(RECORD_SET_VISIT.try_lock(), Err(TryLockError::WouldBlock)));
+                ready.send(()).unwrap();
+                let mut entered = false;
+                with_record_set_lock(SET, || entered = true);
+                assert!(!entered);
+                with_record_set_lock(SET, || panic!("second thread regained access"));
+            }));
+            waiting.recv().unwrap();
+        });
+        worker.unwrap().join().unwrap();
+        assert_eq!(visits, 2);
+        with_record_set_lock(SET, || panic!("original owner regained access"));
+        with_record_set_lock(COLLISION, || visits += 1);
+        assert_eq!(visits, 3);
+    }
+
+    #[test]
+    fn nested_cross_set_push_waits_for_the_other_threads_visit() {
+        use super::with_record_set_lock;
+        use std::{sync::mpsc, time::Duration};
+
+        // Distinct buckets under the old (set >> 3) % 64 scheme.
+        const A: u64 = 0x3210;
+        const B: u64 = 0x3218;
+        let (ready, started) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            with_record_set_lock(B, || {
+                scope.spawn(move || {
+                    ready.send(()).unwrap();
+                    with_record_set_lock(A, || {
+                        with_record_set_lock(A, || panic!("same-set recursion"));
+                        with_record_set_lock(B, || panic!("nested intervention"));
+                        // The original B push would resume here.
+                        resume.send(()).unwrap();
+                    });
+                });
+                started.recv().unwrap();
+                assert_eq!(
+                    resumed.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+            });
+            resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        with_record_set_lock(B, || panic!("shared B regained access"));
+    }
+
+    #[test]
+    fn saturated_owner_slots_never_evict_or_admit_untracked_sets() {
+        use super::record_set_owned;
+
+        let address = |i: u64| 0x6000 + i * 4096 * 8;
+        for i in 0..64 {
+            assert!(record_set_owned(address(i)));
+        }
+        assert!(!record_set_owned(address(64)));
+        assert!(record_set_owned(address(0)));
+        assert!(!record_set_owned(address(64)));
+    }
+
+    #[test]
+    fn recursive_push_also_observes_ownership() {
+        use super::with_record_set_lock;
+
+        std::thread::spawn(|| {
+            with_record_set_lock(0x4560, || {
+                with_record_set_lock(0x4568, || panic!("recursive entry"));
+            });
+        })
+        .join()
+        .unwrap();
+        with_record_set_lock(0x4568, || panic!("missed recursive producer"));
+    }
+
+    use super::{
+        RECORD_SET_KEEP, RECORD_SET_PUSH_BYTES, RETAIL_BUILD, RecordSetHead, RecordSetTrimPlan,
+        oldest_live_to_kill, plan_record_set_trim, record_set_head_from, verify_image_bytes,
+        walk_record_set,
+    };
+
+    fn record_set_guard() -> larp_game::hooks::RecordSetGuard {
+        larp_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.record_set_guard)
+            .expect("the build's entry")
+    }
+
+    fn build_set(specs: &[(u8, u8)], cap: u16) -> (Vec<u8>, RecordSetHead) {
+        let mut buf = vec![0u8; usize::from(cap)];
+        let used: usize = specs.iter().map(|&(sz, _)| usize::from(sz)).sum();
+        let start = usize::from(cap) - used;
+        let mut pos = start;
+        for &(sz, ty) in specs {
+            buf[pos + 0xE] = sz;
+            buf[pos + 0xF] = ty;
+            pos += usize::from(sz);
+        }
+        let base = 0x10_0000u64;
+        let head = RecordSetHead {
+            base,
+            count: specs.len() as u16,
+            used: used as u16,
+            cap,
+            flags: 0x5000,
+        };
+        (buf, head)
+    }
+
+    fn reader(buf: &[u8], base: u64) -> impl Fn(u64) -> [u8; 16] + '_ {
+        move |at| {
+            let offset = (at - base) as usize;
+            buf[offset..offset + 16].try_into().unwrap()
+        }
+    }
+
+    #[test]
+    fn retail_table_is_consistent() {
+        let r = record_set_guard();
+        assert_eq!(r.pusher.entry.len(), 9);
+        assert!(r.pusher.rip_relative.is_empty());
+        assert_eq!(r.checks.len(), 7);
+        assert_eq!(r.checks[0].0, r.pusher.rva);
+        assert!(r.checks[0].1.starts_with(r.pusher.entry));
+        assert!(r.checks.iter().any(|&(rva, _, _)| rva == r.kill));
+        assert!(r.checks.iter().any(|&(rva, _, _)| rva == r.compact));
+    }
+
+    #[test]
+    fn head_from_decodes_layout_offsets() {
+        let mut raw = [0u8; 0x30];
+        raw[8..16].copy_from_slice(&0x1234_5678_9ABCu64.to_le_bytes());
+        raw[0x24..0x26].copy_from_slice(&0x0554u16.to_le_bytes());
+        raw[0x26..0x28].copy_from_slice(&0xFFD0u16.to_le_bytes());
+        raw[0x28..0x2A].copy_from_slice(&0xFFE0u16.to_le_bytes());
+        raw[0x2A..0x2C].copy_from_slice(&0x5000u16.to_le_bytes());
+        assert_eq!(
+            record_set_head_from(&raw),
+            RecordSetHead {
+                base: 0x1234_5678_9ABC,
+                count: 0x0554,
+                used: 0xFFD0,
+                cap: 0xFFE0,
+                flags: 0x5000,
+            }
+        );
+    }
+
+    #[test]
+    fn walk_and_trim_drops_oldest_live_records_at_brink() {
+        let specs = vec![(0x30u8, 0x1Au8); 1364];
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        assert_eq!(recs.len(), 1364);
+        let RecordSetTrimPlan::Trim(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
+            panic!("expected trim plan at brink");
+        };
+        let remaining_live = u32::from(head.used) - (kill.len() as u32) * RECORD_SET_PUSH_BYTES;
+        assert!(remaining_live <= RECORD_SET_KEEP);
+        assert!(remaining_live + RECORD_SET_PUSH_BYTES > RECORD_SET_KEEP);
+        assert_eq!(kill[0], recs.last().unwrap().0);
+        assert_eq!(kill.len() + (remaining_live / RECORD_SET_PUSH_BYTES) as usize, 1364);
+        // Oldest records are removed first, leaving newest entries untouched.
+        assert!(kill.windows(2).all(|w| w[0] > w[1]));
+        assert!(!kill.contains(&recs[0].0));
+    }
+
+    #[test]
+    fn dead_records_prevent_unnecessary_kills_and_are_skipped() {
+        // Enough dead records so live bytes + 0x30 stay <= 0xFF00: compact only, kill nothing.
+        let mut mostly_dead = vec![(0x30u8, 0x00u8); 100];
+        mostly_dead.extend(std::iter::repeat_n((0x30u8, 0x1Au8), 1264));
+        let (buf, head) = build_set(&mostly_dead, 0xFFE0);
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(Vec::new())
+        );
+
+        // Mixed live/dead still over 0xFF00 live bytes: dead records are never killed.
+        let mut mixed = vec![(0x30u8, 0x1Au8); 1362];
+        mixed.push((0x30u8, 0x00u8));
+        mixed.push((0x30u8, 0x00u8));
+        let (buf, head) = build_set(&mixed, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        let (kill, remaining) = oldest_live_to_kill(&recs, RECORD_SET_KEEP);
+        assert!(remaining <= RECORD_SET_KEEP);
+        let dead_oldest = recs[1363].0;
+        let dead_second_oldest = recs[1362].0;
+        assert!(!kill.contains(&dead_oldest));
+        assert!(!kill.contains(&dead_second_oldest));
+        assert_eq!(kill[0], recs[1361].0);
+    }
+
+    #[test]
+    fn a_dead_heavy_set_near_capacity_is_still_compacted() {
+        // `used` is at the brink but nearly every record is dead: the old
+        // plan returned "dead enough" and skipped compaction, so `used`
+        // stayed at the brink. The set must be compacted (with no kills).
+        let mut specs = vec![(0x30u8, 0x00u8); 1360];
+        specs.extend(std::iter::repeat_n((0x30u8, 0x1Au8), 4));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        assert!(u32::from(head.used) + RECORD_SET_PUSH_BYTES > 0xFF00);
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(Vec::new())
+        );
+    }
+
+    #[test]
+    fn dominant_foreign_records_leave_newer_owned_records_intact() {
+        let mut specs = vec![(0x30, 0x1a); 64];
+        specs.extend(std::iter::repeat_n((0x30, 0x05), 1300));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        // 1364 records plus one push minus 1360 slots below the margin.
+        let expected = recs[59..64].iter().rev().map(|r| r.0).collect();
+        assert_eq!(plan_record_set_trim(&head, reader(&buf, head.base)), RecordSetTrimPlan::Trim(expected));
+    }
+
+    #[test]
+    fn unreachable_margin_still_leaves_space_for_a_push() {
+        let mut specs = vec![(0x30, 0x05); 1360];
+        specs.extend(std::iter::repeat_n((0x30, 0x1a), 4));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(vec![recs[1363].0])
+        );
+    }
+
+    #[test]
+    fn a_full_foreign_set_cannot_be_made_safe_by_killing_other_types() {
+        let specs = vec![(0x30, 0x05); 1364];
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(Vec::new())
+        );
+        assert!(u32::from(head.used) + RECORD_SET_PUSH_BYTES > 0xFFE0);
+    }
+
+    #[test]
+    fn only_type_0x1a_records_are_killed_in_a_mixed_set() {
+        // Oldest half is another system's type 0x05, newest half type 0x1a.
+        let mut specs = vec![(0x30u8, 0x1Au8); 682];
+        specs.extend(std::iter::repeat_n((0x30u8, 0x05u8), 682));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        let RecordSetTrimPlan::Trim(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
+            panic!("expected a trim plan");
+        };
+        assert!(!kill.is_empty());
+        for at in &kill {
+            let ty = recs.iter().find(|r| r.0 == *at).unwrap().2;
+            assert_eq!(ty, 0x1A, "killed a record of type {ty:#x}");
+        }
+        // Type 0x05 bytes count as kept, so the kill stops once the total fits.
+        let (_, remaining) = oldest_live_to_kill(&recs, RECORD_SET_KEEP);
+        assert!(remaining <= RECORD_SET_KEEP);
+    }
+
+    #[test]
+    fn malformed_sets_are_rejected() {
+        let specs = vec![(0x30u8, 0x1Au8); 10];
+        let (buf, head) = build_set(&specs, 0x200);
+        assert!(walk_record_set(&head, reader(&buf, head.base)).is_some());
+
+        let mut bad = head;
+        bad.cap = 0;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.used = bad.cap + 1;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.base = 0x1000;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.base = 1u64 << 47;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.count = 0x30;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        bad = head;
+        bad.count = 9;
+        assert!(walk_record_set(&bad, reader(&buf, bad.base)).is_none());
+
+        let mut bad_size = buf.clone();
+        let start = usize::from(head.cap) - usize::from(head.used);
+        bad_size[start + 0x30 + 0xE] = 0x08;
+        assert!(walk_record_set(&head, reader(&bad_size, head.base)).is_none());
+
+        let mut bad_ty = buf.clone();
+        bad_ty[start + 0x30 + 0xF] = 0x25;
+        assert!(walk_record_set(&head, reader(&bad_ty, head.base)).is_none());
+
+        let mut overrun = buf;
+        overrun[start + 9 * 0x30 + 0xE] = 0x40;
+        assert!(walk_record_set(&head, reader(&overrun, head.base)).is_none());
+    }
+
+    #[test]
+    fn verify_image_bytes_checks_bounds_and_content() {
+        let image = [0x41u8, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+        let base = image.as_ptr() as usize;
+
+        // SAFETY: `base..base + image.len()` is our local slice above.
+        let ok = unsafe {
+            verify_image_bytes(
+                base,
+                image.len(),
+                &[(0, &image[..4], "head"), (4, &image[4..], "tail")],
+            )
+        };
+        assert!(ok.is_empty(), "{ok:?}");
+
+        // SAFETY: `verify_image_bytes` rejects out-of-bounds and overflow RVAs before reading.
+        let errs = unsafe {
+            verify_image_bytes(
+                base,
+                image.len(),
+                &[
+                    (7, &[0xEC, 0x28, 0x00], "oob"),
+                    (usize::MAX, &[0x00], "overflow"),
+                    (1, &[0x90, 0x56], "mismatch"),
+                ],
+            )
+        };
+        assert_eq!(errs.len(), 3);
+        assert!(errs[0].contains("outside image"));
+        assert!(errs[1].contains("outside image"));
+        assert!(errs[2].contains("got [56, 56]"));
     }
 }
 
@@ -1430,12 +2311,20 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
+/// the driver's sleep with the start of a frame's simulation and that
+/// simulation's end (`larp_gpu::reflex`).
+///
+/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
+/// before the input is read. The two are never on together on one card (a
+/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
+/// for the day one does.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -2613,89 +3502,19 @@ mod lod_scale_tests {
     }
 }
 
-/// The title's camera selector as it was, the accessor of the object that
-/// holds the view mode, and the mode's offset in it
-/// (`larp_game::hooks::FirstPerson`).
-static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
-
-/// At the entry of the title's camera selector, on its camera thread: the
-/// view mode is held at first person or given back
-/// (`larp_hle::firstperson`).
-extern "C" fn first_person_selecting() {
-    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
-    // as the title calls it.
-    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
-    if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
-    }
-}
-
-/// In place of the camera selector, whose arguments are not known: the
-/// flags and every register a caller may pass something in are kept over
-/// [`first_person_selecting`] (called with its shadow space, the stack on
-/// 16 bytes), then the selector as it was runs with them.
-#[unsafe(naked)]
-extern "C" fn first_person_select() {
-    core::arch::naked_asm!(
-        "pushfq",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "sub rsp, 0x88",
-        "movups [rsp + 0x20], xmm0",
-        "movups [rsp + 0x30], xmm1",
-        "movups [rsp + 0x40], xmm2",
-        "movups [rsp + 0x50], xmm3",
-        "movups [rsp + 0x60], xmm4",
-        "movups [rsp + 0x70], xmm5",
-        "call {selecting}",
-        "movups xmm0, [rsp + 0x20]",
-        "movups xmm1, [rsp + 0x30]",
-        "movups xmm2, [rsp + 0x40]",
-        "movups xmm3, [rsp + 0x50]",
-        "movups xmm4, [rsp + 0x60]",
-        "movups xmm5, [rsp + 0x70]",
-        "add rsp, 0x88",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "popfq",
-        "jmp qword ptr [rip + {original}]",
-        selecting = sym first_person_selecting,
-        original = sym FIRST_PERSON_SELECT,
-    )
-}
-
-/// Detours the title's camera selector in the image at `base`, if it is a
-/// build we have it for: the `first_person` option (the settings file, the
-/// menu's row, F7) then switches the title's first-person view. Call
-/// before the title runs.
+/// Installs the title's native view-state update hooks in the image at `base`,
+/// if it is a build we have them for: the `first_person` option (the settings
+/// file, the menu's row, F7) and the title's native 1P/3P prompt then drive
+/// the title's own first-person view transitions. Call before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
-        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
         return;
     };
-    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
-    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
-    let f = &p.select;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; the hook keeps the selector's registers and stack.
-    match unsafe {
-        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
-    } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
-        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    // threads run yet.
+    unsafe {
+        larp_hle::firstperson::install_view_state(base, p);
     }
 }
 

@@ -19,13 +19,13 @@
 // 0xf7c); a barrier (0xfbc); thread 0, if live, makes the counts of each class exclusive sums over the 16
 // waves (0xfe8-0x1024) and puts the group's first element of class c, the dword at element s6, byte 4 c of
 // table 1 +0x40, into dword 800 + c (0x1028-0x1048); a barrier (0x105c); then each live thread, per class c
-// of its mask, stores (y << 8) | x | (word << 16) in the four components of table 0 +0x780's typed buffer at
+// of its mask, stores (y << 8) | x | (word << 16) in table 0 +0x780's typed buffer (the tile list) at
 // element (dword c of table 1 +0x20) + dword 800 + c + dword c * 32 + w + its count below (0x1060-0x110c).
 // The program writes memory there alone.
 //
 // The interface is the translation's: user data b0 space0, 8 dwords (4: table 0, root parameter 0; 5: table 1,
 // root parameter 1; 6: Other(260)); t252, t253 space1; views from the heap typed as the translation's handles
-// (table 0 +0x780 RWBuffer<float4>, read .x and written whole; table 1 +0x0 a raw SRV; +0x20 and +0x40 raw
+// (table 0 +0x780 RWBuffer<uint>, the R32_UINT tile list; table 1 +0x0 a raw SRV; +0x20 and +0x40 raw
 // UAVs, read only, their strides 8 and 100 the translation's, from the container's resource entries; +0x60 a
 // constant view read as raw bytes, README "Descriptors"). [numthreads(1024, 1, 1)] and
 // [WaveSize(32)] as the translation: the code takes host waves of 32.
@@ -97,8 +97,8 @@
 // - The console's v_rcp_iflag_f32 (0x58) is an approximation; here, as in the translation, a division. The
 //   corrections (0x98-0xc4) make the quotient exact for s10 != 0; for s10 == 0 the result is the host's
 //   conversion of +inf.
-// - The typed buffer is read and written as the translation types it, RWBuffer<float4>, the word as the bits
-//   of x: that the bits reach the texel unchanged rests on the format of the host's view.
+// - The typed buffer is the tile list, an R32_UINT view of packed words: read and written as
+//   RWBuffer<uint>, so the bits reach the texel unchanged (a float view of it would convert them).
 // - The strides of table 1 +0x40 and +0x20 (100, 8) are the translation's, not read in the listing (they are
 //   the console descriptors').
 // - The bounds kept above, for want of a bound in the listing.
@@ -169,7 +169,7 @@ void main(uint3 group_id : SV_GroupID)
     uint count = k.y;
     uint width = k.z;
     // 0x38: table 0 +0x780, the typed buffer read at 0x124 and written at 0x10f4.
-    RWBuffer<float4> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
     uint x, y;
     divide(gid, width, y, x);                   // v1 = x, v2 = y
@@ -189,7 +189,7 @@ void main(uint3 group_id : SV_GroupID)
     uint word = 0u;
     if (in_x && in_y && gid < count)
     {
-        word = asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x);
+        word = words[min((count << 1u) + gid, MAX_ELEMENT)];
         live = true;
     }
 
@@ -285,7 +285,7 @@ void main(uint3 group_id : SV_GroupID)
 
     // 0x1060-0x110c: per class of the thread, its element: the class's first, dword 2 c of table 1 +0x20
     // (stride 8; descriptor 0x1060, load 0x10b8), plus the group's, the wave's and the lane's; there the word
-    // (y << 8) | x | (word << 16), in the four components of table 0 +0x780's typed buffer.
+    // (y << 8) | x | (word << 16), in table 0 +0x780's typed buffer (the tile list).
     if (live)
     {
         uint fe = list_word(table1, 32u);
@@ -300,7 +300,7 @@ void main(uint3 group_id : SV_GroupID)
                 uint first_c = fv.Load((c << 3u) + fs);
                 uint in_wave = below[c] + (upper ? xch[lower_wave + c] : 0u);
                 uint at = first_c + lds[800u + c] + lds[w + (c << 5u)] + in_wave;
-                words[min(at, MAX_ELEMENT)] = asfloat(uint4(value, value, value, value));
+                words[min(at, MAX_ELEMENT)] = value;
             }
         }
     }

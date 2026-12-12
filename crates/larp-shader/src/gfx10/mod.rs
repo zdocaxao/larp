@@ -18,9 +18,121 @@ mod fields;
 mod opcodes;
 mod sp3;
 
-pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
+pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, SmallOps, Valu};
 
 use crate::ShaderError;
+
+/// Inline buffer for the dwords of a machine (or synthetic) instruction,
+/// avoiding a heap `Vec` allocation per decoded instruction.
+#[derive(Clone, Copy)]
+pub struct Words {
+    data: [u32; 6],
+    len: u8,
+}
+
+impl Words {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { data: [0; 6], len: 0 }
+    }
+
+    #[inline]
+    pub fn from_slice(words: &[u32]) -> Self {
+        assert!(words.len() <= 6, "instruction exceeds 6 dwords: {}", words.len());
+        let mut out = Self::empty();
+        out.data[..words.len()].copy_from_slice(words);
+        out.len = words.len() as u8;
+        out
+    }
+
+    #[inline]
+    pub fn push(&mut self, word: u32) {
+        let idx = usize::from(self.len);
+        assert!(idx < 6, "instruction exceeds 6 dwords");
+        self.data[idx] = word;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u32] {
+        let len = usize::from(self.len);
+        &mut self.data[..len]
+    }
+}
+
+impl Default for Words {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for Words {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u32] {
+        self.as_mut_slice()
+    }
+}
+
+impl PartialEq for Words {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Words {}
+
+impl std::fmt::Debug for Words {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl From<&[u32]> for Words {
+    #[inline]
+    fn from(words: &[u32]) -> Self {
+        Self::from_slice(words)
+    }
+}
+
+impl<const N: usize> From<[u32; N]> for Words {
+    #[inline]
+    fn from(words: [u32; N]) -> Self {
+        Self::from_slice(&words)
+    }
+}
+
+impl<'a> IntoIterator for &'a Words {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl IntoIterator for Words {
+    type Item = u32;
+    type IntoIter = std::iter::Take<std::array::IntoIter<u32, 6>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.into_iter().take(usize::from(self.len))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
@@ -53,7 +165,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: Words,
 }
 
 impl Instruction {
@@ -369,11 +481,15 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let mut words = Words::empty();
+    for i in 0..len {
+        words.push(word(i)?);
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words,
     })
 }
 
@@ -572,6 +688,22 @@ mod tests {
         assert_eq!(list[0].name(), Some("s_cbranch_scc1"));
         assert_eq!(list[2].name(), Some("s_endpgm"));
         assert_eq!(list[4].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn inline_words_and_small_ops_preserve_capacity_and_equality() {
+        let mut w = Words::from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(w.len(), 5);
+        w.push(6);
+        assert_eq!(&*w, &[1, 2, 3, 4, 5, 6]);
+        let mut a = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7)]);
+        a.push(Operand::Vector { reg: 2, dwords: 1 });
+        let mut b = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7), Operand::Vector { reg: 2, dwords: 1 }, Operand::Const(200)]);
+        b.as_mut_slice();
+        let mut c = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7)]);
+        c.push(Operand::Vector { reg: 2, dwords: 1 });
+        assert_eq!(a, c);
+        assert_ne!(a, b);
     }
 
     #[test]

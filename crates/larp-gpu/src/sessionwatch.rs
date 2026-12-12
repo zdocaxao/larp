@@ -20,8 +20,9 @@
 //!   draws (a load, a full-screen menu, a cut to black: [`BREAK_DRAWS`])
 //!   between two stretches of the world. Once the world has run again for
 //!   [`SETTLE`] samples the line says the frame rate and the wait before
-//!   and after, and what every figure changed by across the break. A
-//!   cutscene drawn by the world's own passes with no cut to black is not
+//!   and after, and what every figure changed by across the break. Its
+//!   watch-relative start/end and report time line up with other log events.
+//!   A cutscene drawn by the world's own passes with no cut to black is not
 //!   a break by this test; the minute's lines cover it.
 //!
 //! The figures are read only when a line needs them ([`Watch::feed`]'s
@@ -140,6 +141,9 @@ struct Break {
     figures: Vec<Figure>,
     /// Seconds under [`BREAK_DRAWS`].
     secs: f64,
+    /// Watch-relative interval from the first low-draw to last non-world sample.
+    started_at: f64,
+    ended_at: f64,
     /// World samples since it ended, and their mean.
     after: Mean,
 }
@@ -168,6 +172,9 @@ pub(crate) struct Watch {
     /// figures read at the first of them.
     low: u32,
     low_secs: f64,
+    /// Watch-relative start and end of the current low-draw sequence.
+    low_started_at: f64,
+    low_ended_at: f64,
     low_figures: Option<Vec<Figure>>,
     /// Whether the world was seen at all (the start's menu is no break).
     world_seen: bool,
@@ -231,13 +238,25 @@ impl Watch {
             if self.low == 0 {
                 self.low_figures = Some(figures());
                 self.low_secs = 0.0;
+                self.low_started_at = self.now - s.secs;
             }
             self.low += 1;
             self.low_secs += s.secs;
+            self.low_ended_at = self.now;
             if let Some(open) = self.open.as_mut() {
                 // The world did not settle after the break before: the two are one.
                 open.secs += s.secs;
+                open.ended_at = self.low_ended_at;
                 open.after = Mean::default();
+            }
+        } else if s.draws < WORLD_DRAWS {
+            // 500..999 draws are neutral: they extend the window but neither
+            // add low-draw time nor reset the pending low sequence.
+            if self.low > 0 {
+                self.low_ended_at = self.now;
+            }
+            if let Some(open) = self.open.as_mut() {
+                open.ended_at = self.now;
             }
         }
         if self.now - self.written >= EVERY {
@@ -260,10 +279,14 @@ impl Watch {
                 before,
                 figures: self.low_figures.take().unwrap_or_default(),
                 secs: self.low_secs,
+                started_at: self.low_started_at,
+                ended_at: self.low_ended_at,
                 after: Mean::default(),
             });
         }
         self.low = 0;
+        self.low_started_at = 0.0;
+        self.low_ended_at = 0.0;
         self.minute.add(&s);
         if let Some(open) = self.open.as_mut() {
             open.after.add(&s);
@@ -272,11 +295,14 @@ impl Watch {
             self.breaks += 1;
             let now = figures();
             lines.push(Line::Info(format!(
-                "session watch: scene break {} ({:.0} s with under {BREAK_DRAWS:.0} draws a frame: a load, a menu or a cut to \
-                 black) and {SETTLE} s of the world since: before it {:.1} fps with {:.1} ms a frame waiting for the GPU, \
+                "session watch: scene break {} ({:.0} s with under {BREAK_DRAWS:.0} draws a frame; window watch+{:.1}..+{:.1} s; \
+                 reported watch+{:.1} s: a load, a menu or a cut to black) and {SETTLE} s of the world since: before it {:.1} fps with {:.1} ms a frame waiting for the GPU, \
                  after it {:.1} fps with {:.1} ms; changed across it, MB: {}",
                 self.breaks,
                 b.secs,
+                b.started_at,
+                b.ended_at,
+                self.now,
                 b.before.fps(),
                 b.before.gpu_ms(),
                 b.after.fps(),
@@ -424,7 +450,10 @@ fn figures() -> Vec<Figure> {
     out.push(Figure::count("heaps of placed buffers released", released));
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
-    out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));
+    out.push(Figure::bytes(
+        "the process's commit",
+        crate::host::private_bytes(),
+    ));
     if let Some((used, _)) = crate::host::system_commit() {
         out.push(Figure::bytes("the system's commit", used));
     }
@@ -599,6 +628,53 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_break_reports_its_event_window_not_just_the_later_summary_time() {
+        let (mut w, mut reads) = (Watch::default(), 0);
+        run(&mut w, 1, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        for draws in [400.0, 700.0, 400.0, 700.0, 400.0] {
+            assert!(run(&mut w, 1, s(30.0, 0.0, draws), (6000, 3000), &mut reads).is_empty());
+        }
+        run(&mut w, 19, s(12.0, 60.0, 7000.0), (6700, 3600), &mut reads);
+        let lines = run(&mut w, 1, s(12.0, 60.0, 7000.0), (6700, 3600), &mut reads);
+        let [Line::Info(l)] = &lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(
+            l.contains("scene break 1 (3 s with under 500 draws a frame"),
+            "{l}"
+        );
+        assert!(
+            l.contains("window watch+1.0..+6.0 s; reported watch+26.0 s"),
+            "{l}"
+        );
+
+        // A 1,000-draw sample is a world sample and resets the pending break.
+        let (mut w, mut reads) = (Watch::default(), 0);
+        run(&mut w, 1, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        for draws in [400.0, 1000.0, 400.0, 1000.0, 400.0] {
+            run(&mut w, 1, s(30.0, 0.0, draws), (6000, 3000), &mut reads);
+        }
+        let lines = run(&mut w, 20, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        assert!(lines.is_empty(), "{lines:?}");
+
+        // A trailing neutral sample is still part of the event window.
+        let (mut w, mut reads) = (Watch::default(), 0);
+        run(&mut w, 1, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        for draws in [400.0, 400.0, 400.0, 700.0] {
+            run(&mut w, 1, s(30.0, 0.0, draws), (6000, 3000), &mut reads);
+        }
+        let lines = run(&mut w, 20, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        let [Line::Info(l)] = &lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(l.contains("scene break 1 (3 s"), "{l}");
+        assert!(
+            l.contains("window watch+1.0..+5.0 s; reported watch+25.0 s"),
+            "{l}"
+        );
+    }
+
+    #[test]
     fn a_scene_break_is_summed_up_once_the_world_has_settled() {
         let (mut w, mut reads) = (Watch::default(), 0);
         assert!(run(&mut w, 30, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads).is_empty());
@@ -612,6 +688,10 @@ mod tests {
         };
         assert!(
             l.contains("scene break 1 (8 s with under 500 draws a frame"),
+            "{l}"
+        );
+        assert!(
+            l.contains("window watch+30.0..+38.0 s; reported watch+58.0 s"),
             "{l}"
         );
         assert!(l.contains("before it 30.0 fps with 2.0 ms a frame waiting for the GPU, after it 12.0 fps with 60.0 ms"), "{l}");
@@ -651,6 +731,10 @@ mod tests {
             panic!("{lines:?}")
         };
         assert!(l.contains("scene break 1 (9 s"), "{l}");
+        assert!(
+            l.contains("window watch+20.0..+34.0 s; reported watch+54.0 s"),
+            "{l}"
+        );
         assert!(l.contains("the card's own in use +300 (now 6300)"), "{l}");
     }
 

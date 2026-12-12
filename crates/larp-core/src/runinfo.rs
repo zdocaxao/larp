@@ -32,11 +32,19 @@ pub fn get(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{Mutex, MutexGuard, mpsc};
     use std::time::Duration;
+
+    /// The tests share `FACTS`, and one holds its lock: a read of another
+    /// test's in that time gets nothing, as [`super::get`] says. One at a time.
+    fn alone() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn a_fact_is_kept_and_replaced() {
+        let _alone = alone();
         assert_eq!(super::get("runinfo-test"), None);
         super::set("runinfo-test", "a");
         super::set("runinfo-test", String::from("b"));
@@ -45,6 +53,7 @@ mod tests {
 
     #[test]
     fn crash_report_read_does_not_wait_for_a_fact_writer() {
+        let _alone = alone();
         let facts = super::FACTS.lock().unwrap_or_else(|e| e.into_inner());
         let (done, result) = mpsc::channel();
         let reader = std::thread::spawn(move || {

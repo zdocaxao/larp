@@ -20,6 +20,17 @@ if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
 set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
 if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
 set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+if exist "%LARP_GAME_EXE%" goto :larp_dir_ok
+rem A hand-made game-dir.txt is written in the system code page, not UTF-8: re-read it there.
+for /f "tokens=3" %%a in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage" /v ACP 2^>nul') do set "LARP_ANSI_CP=%%a"
+set "LARP_GAME_DIR="
+if defined LARP_ANSI_CP chcp %LARP_ANSI_CP% >nul
+set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
+if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+:larp_dir_ok
 
 if not exist "%LARP_GAME_EXE%" (
     echo ERROR: game_scarlett_master.exe not found at:
@@ -54,7 +65,7 @@ echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullsc
 echo.
 
 pushd "%LARP_ROOT%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-xbox-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-xbox-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" (

@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -321,6 +321,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// `LARP_UMA_SINGLE_COPY=1`: opt-in single-copy shadow buffers on UMA hosts.
+fn uma_single_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_UMA_SINGLE_COPY"))
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
@@ -331,6 +337,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
+    if uma_single_copy() && host.is_uma() {
+        static SAID: Once = Once::new();
+        SAID.call_once(|| tracing::info!("host copy: single-copy UMA mode active (LARP_UMA_SINGLE_COPY=1)"));
+        return None;
+    }
     if !host.card_ready() {
         return None;
     }
@@ -1646,6 +1657,84 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// outside buffers.
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+// Opt-in allocation-route counters for Issue #1500. Each route stores counts
+// for seven padded-size buckets followed by total padded bytes. A copy is
+// counted once, by where its buffer came from: the title's alias pool, the
+// shared heap of small copies (`crate::ownedslab`), a shared copy heap
+// (`crate::copyheaps`), or a committed buffer of its own, which is counted by
+// why it was not pooled (a window, no pool buffer, or a pool buffer that could
+// not be made or held). The route is known only once the buffer is made.
+const OWNED_COPY_SIZE_BUCKETS: usize = 7;
+const OWNED_COPY_STAT_FIELDS: usize = OWNED_COPY_SIZE_BUCKETS + 1;
+const OWNED_COPY_WINDOW: usize = 0;
+// Outcome only: `buffer()` can return None for several pool/refusal reasons.
+const OWNED_COPY_POOL_BUFFER_NONE: usize = 1;
+const OWNED_COPY_POOL_FAILED: usize = 2;
+const OWNED_COPY_POOL_HIT: usize = 3;
+// Placed with other small copies after the pool did not take it.
+const OWNED_COPY_SLAB: usize = 4;
+// Packed into a shared copy heap (`crate::copyheaps::buffer`): not committed.
+const OWNED_COPY_PACKED: usize = 5;
+const OWNED_COPY_ROUTES: usize = 6;
+static OWNED_COPY_STATS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static OWNED_COPY_STATS: [[AtomicU64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES] =
+    [const { [const { AtomicU64::new(0) }; OWNED_COPY_STAT_FIELDS] }; OWNED_COPY_ROUTES];
+
+fn owned_copy_stats_enabled() -> bool {
+    *OWNED_COPY_STATS_ENABLED.get_or_init(|| larp_core::switch::on("LARP_OWNED_COPY_STATS"))
+}
+
+fn owned_copy_size_bucket(size: u64) -> usize {
+    match size {
+        n if n <= 64 * 1024 => 0,
+        n if n <= 256 * 1024 => 1,
+        n if n <= 1024 * 1024 => 2,
+        n if n <= 4 * 1024 * 1024 => 3,
+        n if n <= 16 * 1024 * 1024 => 4,
+        n if n <= 64 * 1024 * 1024 => 5,
+        _ => 6,
+    }
+}
+
+/// The route an owned copy is counted under, by where its buffer came from.
+/// `asked` is what asking the alias pool came to, before anything else was
+/// tried ([`OWNED_COPY_WINDOW`] for a window, which never asks it);
+/// `placed` whether the copy got a buffer placed in a heap at all, and
+/// `slab` whether that heap is the shared one of small copies, and `packed`
+/// whether a copy neither of them placed went into a shared copy heap
+/// (`crate::copyheaps::buffer`) instead of a committed buffer.
+///
+/// A placed buffer counts as the heap it is in: the slab's, else the
+/// pool's. A packed one counts as packed. Only a committed buffer counts as
+/// `asked`, the reason the pool did not give one, whether or not the slab
+/// was then tried and refused.
+fn owned_copy_route(asked: usize, placed: bool, slab: bool, packed: bool) -> usize {
+    match (placed, slab, packed) {
+        (true, true, _) => OWNED_COPY_SLAB,
+        (true, false, _) => OWNED_COPY_POOL_HIT,
+        (false, _, true) => OWNED_COPY_PACKED,
+        (false, _, false) => asked,
+    }
+}
+
+fn record_owned_copy_stats(route: usize, padded_size: u64) {
+    if !owned_copy_stats_enabled() {
+        return;
+    }
+    OWNED_COPY_STATS[route][owned_copy_size_bucket(padded_size)].fetch_add(1, Ordering::Relaxed);
+    OWNED_COPY_STATS[route][OWNED_COPY_SIZE_BUCKETS].fetch_add(padded_size, Ordering::Relaxed);
+}
+
+/// Takes the counts and zeroes them, one field at a time: a copy recorded
+/// meanwhile can have its count in one report and its bytes in the next.
+fn take_owned_copy_stats() -> Option<[[u64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES]> {
+    owned_copy_stats_enabled().then(|| {
+        std::array::from_fn(|route| {
+            std::array::from_fn(|field| OWNED_COPY_STATS[route][field].swap(0, Ordering::Relaxed))
+        })
+    })
+}
+
 /// For the reservations' lines: [`OWNED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn owned_copies() -> [u64; 3] {
@@ -1823,51 +1912,81 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
+}
+
+fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in
+    // it goes after the shortest wait, whatever the PC's memory says.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    move |s| {
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        !s.owned
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    }
+}
+
+fn let_go_idle_from<T, F: Fn(&T) -> bool>(
+    loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    prepare: impl FnOnce() -> F,
+    retire: impl FnOnce(Vec<Arc<T>>),
+) {
+    // Skip memory queries on an empty sweep and keep them outside the map lock.
+    if loose.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let idle = prepare();
+    let gone: Vec<_> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        map.extract_if(.., |_, s| Arc::strong_count(s) == 1 && idle(s))
+            .map(|(_, s)| s)
+            .collect()
     };
     if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
+        retire(gone);
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
-    }
-    // Periodically reap dropped Weak<Shadow> entries from CARDED even when
-    // card_dirty takes its lock-free O(1) fast path.
-    if let Ok(mut carded) = CARDED.try_lock() {
+    // Even a sweep with no evictions may find dead entries skipped by card_dirty.
+    if let Ok(mut carded) = carded.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
+    }
+}
+
+fn retire_idle(gone: Vec<Arc<Shadow>>) {
+    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    crate::host::trail(|| {
+        format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+    });
+    LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+    LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+        crate::host::retire_release_many(batch.len(), bytes, batch);
+    });
+}
+
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Keep oversized windows intact in their own batch.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(bytes, batch);
     }
 }
 
@@ -1956,6 +2075,42 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+}
+
+/// Logs the allocation route and padded-size distribution of owned copies once a minute.
+pub(crate) fn owned_copy_stats_line() {
+    // Off: one cached read and out, before the clock or any counter is touched.
+    if !owned_copy_stats_enabled() {
+        return;
+    }
+    const EVERY_MS: u64 = 60_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next
+        || NEXT
+            .compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Some(stats) = take_owned_copy_stats() else {
+        return;
+    };
+    if stats
+        .iter()
+        .any(|route| route.iter().any(|value| *value != 0))
+    {
+        tracing::info!(
+            "owned-copy allocations in last minute (counts by padded size <=64 KiB, <=256 KiB, <=1 MiB, <=4 MiB, <=16 MiB, <=64 MiB, >64 MiB; final value is total bytes): window={:?}, pool_buffer_none={:?}, pool_create_or_hold_failed={:?}, pool_hit={:?}, slab={:?}, packed={:?}",
+            stats[OWNED_COPY_WINDOW],
+            stats[OWNED_COPY_POOL_BUFFER_NONE],
+            stats[OWNED_COPY_POOL_FAILED],
+            stats[OWNED_COPY_POOL_HIT],
+            stats[OWNED_COPY_SLAB],
+            stats[OWNED_COPY_PACKED],
+        );
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -2275,13 +2430,24 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
+        let (pooled, fallback_route) = if window {
+            (None, OWNED_COPY_WINDOW)
+        } else {
+            match crate::poolheap::buffer(start as usize, size) {
+                None => (None, OWNED_COPY_POOL_BUFFER_NONE),
+                Some((heap, offset)) => {
+                    let buffer = host()?
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                    if buffer.is_none() {
+                        crate::poolheap::refused();
+                        (None, OWNED_COPY_POOL_FAILED)
+                    } else {
+                        (buffer, OWNED_COPY_POOL_HIT)
+                    }
+                }
             }
-            buffer
-        });
+        };
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2293,11 +2459,21 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
+        let placed = pooled.is_some();
+        let mut packed = false;
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
-                .or_else(|| host()?.owned_title_buffer(size, None))?,
+            None => match crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset)))) {
+                Some(buffer) => {
+                    packed = true;
+                    buffer
+                }
+                None => host()?.owned_title_buffer(size, None)?,
+            },
         };
+        // Counted once the copy has its buffer, never for one not made, and
+        // by the buffer it got: a packed copy is not a committed one.
+        record_owned_copy_stats(owned_copy_route(fallback_route, placed, slab.is_some(), packed), size);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2333,6 +2509,11 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
+        Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
@@ -4436,6 +4617,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     );
 }
 
+/// Whether `buffer` is the copy of a title buffer that holds `address`. Makes
+/// none.
+pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .any(|(_, e)| e.end > address && e.shadow.as_ref().is_some_and(|s| s.buffer == *buffer))
+}
+
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
@@ -6119,6 +6310,93 @@ mod grid_start_tests {
     }
 }
 
+
+#[cfg(test)]
+mod owned_copy_stats_tests {
+    use super::{
+        OWNED_COPY_PACKED, OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED, OWNED_COPY_POOL_HIT, OWNED_COPY_ROUTES,
+        OWNED_COPY_SLAB, OWNED_COPY_WINDOW, owned_copy_route, owned_copy_size_bucket,
+    };
+
+    /// What one call of the counter costs an owned copy, in whichever state
+    /// `LARP_OWNED_COPY_STATS` puts this process: run once without it (the
+    /// cached branch alone) and once with it at 1 (two relaxed adds).
+    /// `cargo test -p larp-gpu --lib benchmark_record_owned_copy_stats -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_record_owned_copy_stats() {
+        const CALLS: u64 = 50_000_000;
+        let on = super::owned_copy_stats_enabled();
+        let started = std::time::Instant::now();
+        for i in 0..CALLS {
+            let size = std::hint::black_box(4096 + (i & 0xffff) * 64);
+            super::record_owned_copy_stats(std::hint::black_box((i % OWNED_COPY_ROUTES as u64) as usize), size);
+        }
+        let ns = started.elapsed().as_nanos() as f64 / CALLS as f64;
+        println!("record_owned_copy_stats, LARP_OWNED_COPY_STATS {}: {ns:.2} ns a call", if on { "on" } else { "off" });
+    }
+
+    /// Each way `Shadow::owned_copy` can get its buffer, and the one route
+    /// it is counted under.
+    #[test]
+    fn a_copy_is_counted_by_where_its_buffer_came_from() {
+        // The alias pool gave the buffer.
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false, false), OWNED_COPY_POOL_HIT);
+        // The pool had none, or its buffer could not be made or held, and
+        // the shared heap of small copies took the copy: the slab's, not
+        // the pool's (what the rebase of #1671 added).
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, true, true, false), OWNED_COPY_SLAB);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true, false), OWNED_COPY_SLAB);
+        // A window never asks the pool; small ones go to the slab too.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, true, true, false), OWNED_COPY_SLAB);
+        // The slab refused as well (too large, or no room): a committed
+        // buffer, counted by why the pool did not give one.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, false, false, false), OWNED_COPY_WINDOW);
+        assert_eq!(
+            owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, false, false, false),
+            OWNED_COPY_POOL_BUFFER_NONE
+        );
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, false, false, false), OWNED_COPY_POOL_FAILED);
+        // Neither placed it, but the shared copy heap took it
+        // (`crate::copyheaps::buffer`): packed, whatever the pool's reason,
+        // and never under a reason that stands for a committed buffer.
+        for asked in [OWNED_COPY_WINDOW, OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED] {
+            assert_eq!(owned_copy_route(asked, false, false, true), OWNED_COPY_PACKED, "asked {asked}");
+        }
+        // A placed buffer is never also packed (`copyheaps` is tried only
+        // when nothing was placed), but if it were, the placement wins.
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false, true), OWNED_COPY_POOL_HIT);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true, true), OWNED_COPY_SLAB);
+        // Every route is a row of the table.
+        for route in [
+            OWNED_COPY_WINDOW,
+            OWNED_COPY_POOL_BUFFER_NONE,
+            OWNED_COPY_POOL_FAILED,
+            OWNED_COPY_POOL_HIT,
+            OWNED_COPY_SLAB,
+            OWNED_COPY_PACKED,
+        ] {
+            assert!(route < OWNED_COPY_ROUTES);
+        }
+    }
+
+    #[test]
+    fn padded_copy_size_buckets_cover_boundaries() {
+        assert_eq!(owned_copy_size_bucket(64 * 1024), 0);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 + 1), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024 + 1), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024 + 1), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024 + 1), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024 + 1), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024 + 1), 6);
+    }
+}
+
 #[cfg(test)]
 mod card_dirty_tests {
     use super::*;
@@ -6489,11 +6767,69 @@ mod carded_tests {
     use std::sync::{Arc, Mutex, RwLock, Weak};
     use std::thread;
 
-    use super::{Entry, card_dirty_from, note_carded_in};
+    use super::{Entry, batch_shadow_chunks, card_dirty_from, let_go_idle_from, note_carded_in};
 
     #[derive(Default)]
     struct MockCard {
         dirty: Mutex<Vec<(usize, usize)>>,
+        len: u64,
+    }
+
+    #[test]
+    fn let_go_idle_empty_skips_memory_queries_and_retirement() {
+        let loose = Mutex::new(BTreeMap::<_, Arc<MockCard>>::new());
+        let carded = Mutex::new(Vec::new());
+        let mut queried = false;
+        let_go_idle_from(&loose, &carded, || {
+            queried = true;
+            |_| true
+        }, |_| panic!("empty sweep retired a window"));
+        assert!(!queried);
+        assert!(carded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn let_go_idle_prunes_dead_cards_without_evictions() {
+        let live = Arc::new(MockCard::default());
+        let dead = Arc::new(MockCard::default());
+        let loose = Mutex::new(BTreeMap::from([((1, 1), live.clone())]));
+        let carded = Mutex::new(vec![Arc::downgrade(&dead), Arc::downgrade(&live)]);
+        drop(dead);
+
+        let_go_idle_from(&loose, &carded, || {
+            assert!(loose.try_lock().is_ok(), "memory query held the map lock");
+            |_| true
+        }, |_| panic!("a second owner still holds the window"));
+
+        assert!(Arc::ptr_eq(&loose.lock().unwrap()[&(1, 1)], &live));
+        let cards = carded.lock().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].ptr_eq(&Arc::downgrade(&live)));
+    }
+
+    #[test]
+    fn let_go_idle_batches_evictions_and_keeps_oversized_windows_whole() {
+        const MIB: u64 = 1024 * 1024;
+        let mut map = BTreeMap::new();
+        for (i, size) in [4, 12, 8, 20, 4].into_iter().enumerate() {
+            let len = size * MIB;
+            map.insert((i as u64, len), Arc::new(MockCard { len, ..Default::default() }));
+        }
+        let loose = Mutex::new(map);
+        let carded = Mutex::new(Vec::new());
+        let mut batches = Vec::new();
+        let_go_idle_from(&loose, &carded, || |_| true, |gone| {
+            assert!(loose.try_lock().unwrap().is_empty());
+            batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+                batches.push((bytes, batch.iter().map(|s| s.len / MIB).collect::<Vec<_>>()));
+            });
+        });
+        assert_eq!(batches, [
+            (16 << 20, vec![4, 12]),
+            (8 << 20, vec![8]),
+            (20 << 20, vec![20]),
+            (4 << 20, vec![4]),
+        ]);
     }
 
     fn take_mock_dirty(card: &MockCard) -> Vec<(usize, usize)> {

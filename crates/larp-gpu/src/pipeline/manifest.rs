@@ -6,8 +6,8 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
+//! translator and pipeline sources ([`PIPELINE_SOURCES`]), the translation's
+//! settings ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
 //! switches. The file holds a hash of all of them ([`Parts`]); a file of
@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -68,15 +68,34 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_TRACY_WAIT",
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
+    "LARP_TITLE_TEXTURES_IN_HEAPS",
+    // Alias-pool sharing selects resource backing memory, independent of the PSO description.
+    "LARP_ALIAS_SHARE",
+    "LARP_ANTILAG2",
+    "LARP_SWAP_BUFFERS",
+    "LARP_EVEN_PACING",
+    "LARP_SWEEP_SETTLE",
+    "LARP_INLINE_SMALL_COPIES",
+    "LARP_UMA_SINGLE_COPY",
+    "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Where some render targets' memory comes from (#3285, `placedrt`): a
+    // texture is made with the same description either way, so no
+    // pipeline's description or translation follows from it.
+    "LARP_COMMITTED_RT_PLACED_TEST",
     // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
     // recording-thread count (`apps/larp` `subrender`): neither reaches a
     // pipeline's description, so live A/B of either keeps the manifest.
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
+    // The recording threads' priority (`larp-gpu` `list`): raising them
+    // changes when lists are recorded, never what a pipeline's description
+    // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
+    // really do alternate instead of invalidating it).
+    "LARP_OPT_RECORD_PRIORITY",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
@@ -92,6 +111,11 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    // The view-age switch (`texevents`): whether a streamed texture's view
+    // is made ahead and its slot held, or the young ones only counted. It
+    // is read at record time and reaches no pipeline's description, so an
+    // A/B of it keeps the manifest.
+    "LARP_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -191,9 +215,11 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// Reads the manifest of this build beside the blobs, when on (`make::listed`, before
+/// the first pipeline is made; `LARP_WARM_MANIFEST`).
+///
+/// Nothing else waits on disk I/O until it reads the manifest first (by the time a device is
+/// created, this load runs on the calling thread).
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -208,7 +234,7 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let identity = identity_now(dir);
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -414,28 +440,79 @@ fn to_hex(bytes: &[u8; 16]) -> String {
     })
 }
 
+/// The `larp-gpu` source files that determine pipeline descriptions, root
+/// signatures, descriptor/sampler heap limits, shader replacement/caching, and
+/// blob names. Tested in `tests/pipeline_sources.rs` against `pipeline/` and
+/// `descriptor/` files and `crate::` imports.
+pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+    ("bvh.rs", include_str!("../bvh.rs")),
+    ("byteviews.rs", include_str!("../byteviews.rs")),
+    ("descriptor.rs", include_str!("../descriptor.rs")),
+    ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+    ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
+    ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
+    ("draw.rs", include_str!("../draw.rs")),
+    ("formatviews.rs", include_str!("../formatviews.rs")),
+    ("halves.rs", include_str!("../halves.rs")),
+    ("indirect.rs", include_str!("../indirect.rs")),
+    ("nullviews.rs", include_str!("../nullviews.rs")),
+    ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("pipeline/blobs.rs", include_str!("blobs.rs")),
+    ("pipeline/catalog.rs", include_str!("catalog.rs")),
+    ("pipeline/created.rs", include_str!("created.rs")),
+    ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/known.rs", include_str!("known.rs")),
+    ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/manifest.rs", include_str!("manifest.rs")),
+    ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("pipeline/samplers/list.rs", include_str!("samplers/list.rs")),
+    ("primitive.rs", include_str!("../primitive.rs")),
+    ("resource.rs", include_str!("../resource.rs")),
+    ("root.rs", include_str!("../root.rs")),
+    ("rootsize.rs", include_str!("../rootsize.rs")),
+    ("rt.rs", include_str!("../rt.rs")),
+    ("sampler.rs", include_str!("../sampler.rs")),
+    ("shader_cache.rs", include_str!("../shader_cache.rs")),
+    ("shader_replace.rs", include_str!("../shader_replace.rs")),
+    ("signature.rs", include_str!("../signature.rs")),
+];
+
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
+    /// Digest of `larp-shader` translator/data sources, `PIPELINE_SOURCES`,
+    /// `Cargo.lock`, the package version, and the `rustc` version.
+    sources: [u8; 32],
+    /// The build's configuration (`LARP_BUILD_CONFIG`, from `build.rs`): the
+    /// active features, target and target features, profile, opt-level and a
+    /// digest of the `rustc` flags. The same sources built another way can
+    /// lay pipelines out otherwise.
+    build_config: &'static str,
     /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// and the package version are in [`Parts::sources`].
     translation: [u8; 32],
     diagnostics: bool,
+    sites_counted: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
     driver: Option<u32>,
     blackwell: bool,
+    /// Host GPU capabilities read by pipeline creation (`pipeline/host.rs`,
+    /// `pipeline/make.rs`) that alter PSO descriptions or pipeline selection.
+    mesh_shaders: bool,
+    depth_bounds: bool,
+    is_amd: bool,
+    /// A device known to lack native 16-bit ops refuses replacements that use them.
+    native_16bit_ops: Option<bool>,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, as many of them as were
-    /// placed, or unordered.
-    samplers: Vec<u8>,
+    /// (`super::samplers::identity`): the order's places (the title's, and
+    /// under Wine the listed samplers past them), as many as were placed, or
+    /// unordered.
+    samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -451,15 +528,25 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.sources);
+        part(self.build_config.as_bytes());
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
+        part(&[u8::from(self.sites_counted)]);
         part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
-        part(&self.samplers);
+        part(&[u8::from(self.mesh_shaders)]);
+        part(&[u8::from(self.depth_bounds)]);
+        part(&[u8::from(self.is_amd)]);
+        part(&[match self.native_16bit_ops {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }]);
+        part(self.samplers);
         for module in &self.modules {
             part(module);
         }
@@ -472,30 +559,29 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+/// This run's identity.
+fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        sources: *source_digest(),
+        build_config: env!("LARP_BUILD_CONFIG"),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
+        sites_counted: larp_shader::emit::sites::counted(),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
+        depth_bounds: host.is_some_and(|h| h.depth_bounds()),
+        is_amd: host.is_some_and(|h| h.is_amd()),
+        native_16bit_ops: crate::host::native_16bit_ops(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    parts.identity()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -509,9 +595,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
+/// whatever their prefix, so none is left to [`blob_env`]; the shader and
+/// pipeline sources plus package version live in [`Parts::sources`].
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(larp_shader::emit::host_float_bits())
@@ -528,6 +613,18 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    // The host can resolve the same environment to different translation settings.
+    hash.update(&[
+        u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        u8::from(larp_shader::emit::coherent_views_enabled()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
+        u8::from(larp_shader::emit::defer_pixel_discards()),
+        u8::from(larp_shader::emit::single_return()),
+    ]);
+    let quads = larp_shader::emit::no_live_quads_key();
+    feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
@@ -555,11 +652,65 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+fn feed_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn feed_normalized_lf(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
+    hash.update(&((bytes.len() - crlf) as u64).to_le_bytes());
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            if i > seg_start {
+                hash.update(&bytes[seg_start..i]);
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        hash.update(&bytes[seg_start..]);
+    }
+}
+
+fn source_digest_from(
+    pkg_version: &str,
+    rustc_version: &str,
+    cargo_lock: &[u8],
+    shader_sources: &[&str],
+    pipeline_sources: &[(&str, &str)],
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+    feed_bytes(&mut hash, b"larp-warm-manifest-sources-v1");
+    feed_bytes(&mut hash, pkg_version.as_bytes());
+    feed_bytes(&mut hash, rustc_version.as_bytes());
+    feed_normalized_lf(&mut hash, cargo_lock);
+    hash.update(&(shader_sources.len() as u64).to_le_bytes());
+    for src in shader_sources {
+        feed_normalized_lf(&mut hash, src.as_bytes());
+    }
+    hash.update(&(pipeline_sources.len() as u64).to_le_bytes());
+    for (path, text) in pipeline_sources {
+        feed_bytes(&mut hash, path.as_bytes());
+        feed_normalized_lf(&mut hash, text.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+fn source_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::manifest_sources(),
+            PIPELINE_SOURCES,
+        )
+    })
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -635,13 +786,19 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            sources: [1; 32],
+            build_config: "features=;target=x86_64-pc-windows-msvc;profile=release",
             translation: [2; 32],
             diagnostics: false,
+            sites_counted: false,
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
-            samplers: b"title places".to_vec(),
+            mesh_shaders: false,
+            depth_bounds: false,
+            is_amd: false,
+            native_16bit_ops: None,
+            samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -687,20 +844,27 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 22] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("sources", |p| p.sources[31] ^= 1),
+            ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
+            ("sites counted", |p| p.sites_counted = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
-            // The static samplers' places: part of the list, or no order kept.
+            ("mesh shaders", |p| p.mesh_shaders = true),
+            ("depth bounds", |p| p.depth_bounds = true),
+            ("is amd", |p| p.is_amd = true),
+            ("native 16-bit supported", |p| p.native_16bit_ops = Some(true)),
+            ("native 16-bit unsupported", |p| p.native_16bit_ops = Some(false)),
+            // The static samplers' places: part of the order, or no order kept.
             ("samplers in part", |p| {
-                p.samplers.extend(25u32.to_le_bytes())
+                p.samplers = b"title places\x19\0\0\0"
             }),
-            ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),
+            ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
@@ -742,12 +906,38 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_OPT_RECORD_PRIORITY", "1"),
+            ("LARP_OPT_RECORD_PRIORITY", "ab"),
+            ("LARP_OPT_RECORD_PRIORITY", "0"),
+            ("LARP_ALIAS_SHARE", "0"),
+            ("LARP_ALIAS_SHARE", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    /// The view-age switch is read only where lists are recorded
+    /// (`texevents`), so an A/B of it - every word it takes, in either
+    /// spelling of the name, set or cleared - keeps the warm manifest and
+    /// leaves the identity's bytes as they were.
+    #[test]
+    fn the_view_age_switch_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1", "off", "on", ""] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &switched.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
         }
     }
 
@@ -803,10 +993,37 @@ mod tests {
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
+            ("LARP_ANTILAG2", "1"),
+            ("LARP_SWAP_BUFFERS", "3"),
+            ("LARP_EVEN_PACING", "1"),
+            ("LARP_SWEEP_SETTLE", "1"),
+            ("LARP_INLINE_SMALL_COPIES", "1"),
+            ("LARP_UMA_SINGLE_COPY", "1"),
+            ("LARP_FSR_VERSION", "3.1"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// Switching the placed render targets (#3285) on or off keeps the warm
+    /// manifest: where a render target's memory comes from names no blob.
+    #[test]
+    fn placed_render_target_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(
+                with(Some(("LARP_COMMITTED_RT_PLACED_TEST", value))),
+                base,
+                "LARP_COMMITTED_RT_PLACED_TEST={value} changed the identity"
+            );
+        }
     }
 
     /// A test harness gives each run its own script file; the path is no input
@@ -842,7 +1059,7 @@ mod tests {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
-        for knob in RUNTIME_ONLY {
+        for &knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
         for place in PLACES {
@@ -1004,8 +1221,253 @@ mod tests {
             assert_eq!(mode(on), Mode::On, "{on:?}");
         }
         // Not one of the words: warned of, and on.
+        assert_eq!(mode(Some("1")), Mode::On);
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
+        }
+    }
+
+    #[test]
+    fn source_digest_is_deterministic_and_non_zero() {
+        let a = *source_digest();
+        let b = *source_digest();
+        assert_eq!(a, b);
+        assert_ne!(a, [0; 32]);
+    }
+
+    #[test]
+    fn source_digest_normalizes_crlf_to_lf() {
+        let mut h_lf = blake3::Hasher::new();
+        let mut h_crlf = blake3::Hasher::new();
+        feed_normalized_lf(&mut h_lf, b"fn f() {\n    let x = 1;\n}\n");
+        feed_normalized_lf(&mut h_crlf, b"fn f() {\r\n    let x = 1;\r\n}\r\n");
+        assert_eq!(h_lf.finalize().as_bytes(), h_crlf.finalize().as_bytes());
+    }
+
+    #[test]
+    fn build_config_changes_the_identity() {
+        // Same sources, `Cargo.lock` and `rustc`, built another way: no file of
+        // one build is read by the other.
+        let configs = [
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=diagnostics;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=;target=x86_64-unknown-linux-gnu;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=debug;opt-level=0;target-features=;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=avx2;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=1",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for config in configs {
+            let mut p = parts();
+            p.build_config = config;
+            assert!(seen.insert(p.identity()), "{config} shares an identity");
+        }
+        // This build's own configuration names each input.
+        let own = env!("LARP_BUILD_CONFIG");
+        for key in ["features=", ";target=", ";profile=", ";opt-level=", ";target-features=", ";rustflags="] {
+            assert!(own.contains(key), "`LARP_BUILD_CONFIG` lacks {key}: {own}");
+        }
+        assert!(!own.contains(";target=;"), "`LARP_BUILD_CONFIG` has no target: {own}");
+        assert_eq!(
+            own.contains("diagnostics"),
+            cfg!(feature = "diagnostics"),
+            "`LARP_BUILD_CONFIG` features follow the build's: {own}"
+        );
+    }
+
+    #[test]
+    fn rustc_version_is_captured() {
+        let ver = env!("LARP_RUSTC_VERSION");
+        assert!(!ver.is_empty());
+        assert_ne!(ver, "unknown");
+    }
+
+    #[test]
+    fn source_digest_boundary_preserves_unrelated_rebuilds_and_invalidates_included_inputs() {
+        // (a) `source_digest()` hashes the exact live build inputs through `source_digest_from`.
+        let live_digest = source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::manifest_sources(),
+            PIPELINE_SOURCES,
+        );
+        assert_eq!(live_digest, *source_digest());
+
+        // `PIPELINE_SOURCES` only tracks `larp-gpu` modules, never `larp-hle` or other crates.
+        for &(path, _) in PIPELINE_SOURCES {
+            assert!(!path.contains("larp-hle"), "unexpected non-gpu path: {path}");
+            assert!(!path.starts_with("../"), "unexpected out-of-crate path: {path}");
+            assert!(path.ends_with(".rs"), "expected rust source path: {path}");
+        }
+
+        // (b) An unrelated rebuild (e.g. an HLE/audio/input-only change) leaves all
+        // included digest inputs untouched, keeping `Parts::identity()` and the manifest.
+        let pkg_version = "0.1.0";
+        let rustc_version = "rustc 1.85.0 (000000000 2025-01-01)";
+        let cargo_lock = b"version = 4\n[[package]]\nname = \"larp-gpu\"\n";
+        let shader_sources = ["fn emit_a() {}\n", "fn emit_b() {}\n"];
+        let pipeline_sources = [
+            ("pipeline/host.rs", "fn host() {}\n"),
+            ("pipeline/known.rs", "fn known() {}\n"),
+        ];
+
+        let base_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        let mut base = parts();
+        base.sources = base_digest;
+        let bytes = encode(&base.identity(), vec![(name(1), name(2)), (name(3), name(4))]);
+
+        let rebuilt_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        assert_eq!(rebuilt_digest, base_digest);
+        let mut rebuilt = base.clone();
+        rebuilt.sources = rebuilt_digest;
+        assert_eq!(rebuilt.identity(), base.identity());
+        let decoded = decode(&bytes, &rebuilt.identity())
+            .expect("unrelated rebuild invalidated the warm manifest");
+        assert_eq!(decoded.get(&name(1)), Some(&name(2)));
+        assert_eq!(decoded.get(&name(3)), Some(&name(4)));
+
+        // (c) Mutating any included input changes both the digest and `Parts::identity()`
+        // and invalidates the encoded warm manifest.
+        let cases: [(&str, [u8; 32]); 10] = [
+            (
+                "pkg_version",
+                source_digest_from(
+                    "0.1.1",
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "rustc_version",
+                source_digest_from(
+                    pkg_version,
+                    "rustc 1.86.0 (111111111 2025-02-01)",
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "cargo_lock",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    b"version = 4\n[[package]]\nname = \"larp-gpu\"\nversion = \"0.2.0\"\n",
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() { let _ = 1; }\n", "fn emit_b() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n", "fn emit_b() {}\n", "fn emit_c() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "pipeline_sources path",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host_alt.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() { let _ = 1; }\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                        ("pipeline/extra.rs", "fn extra() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[("pipeline/host.rs", "fn host() {}\n")],
+                ),
+            ),
+        ];
+
+        let mut seen_digests = std::collections::HashSet::from([base_digest]);
+        let mut seen_identities = std::collections::HashSet::from([base.identity()]);
+        for (label, changed_digest) in cases {
+            assert_ne!(changed_digest, base_digest, "{label} did not change source_digest_from");
+            assert!(seen_digests.insert(changed_digest), "{label} collided on source_digest_from");
+            let mut changed = base.clone();
+            changed.sources = changed_digest;
+            let changed_identity = changed.identity();
+            assert_ne!(changed_identity, base.identity(), "{label} did not change identity");
+            assert!(seen_identities.insert(changed_identity), "{label} collided on identity");
+            assert!(
+                decode(&bytes, &changed_identity).is_none(),
+                "{label} failed to invalidate the warm manifest"
+            );
         }
     }
 }

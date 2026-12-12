@@ -48,7 +48,7 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
-    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    crate::open_shader_replacements()?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
@@ -156,7 +156,7 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=nintendo|switch|switch-pro: force Nintendo labels
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPTS=xbox|pad: keep stock Xbox prompts
     {
         use larp_game::prompts::Style;
         let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
@@ -279,6 +279,9 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    if crate::hooks::record_set_guard_enabled(std::env::var_os("LARP_RECORD_SET_GUARD").as_deref()) {
+        crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -872,9 +875,10 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "keyboard",
         "kb",
         "xbox",
+        "pad",
     ];
     match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
-        Some("xbox") => PromptsAsked::Xbox,
+        Some("xbox" | "pad") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("nintendo" | "switch" | "switch-pro") => PromptsAsked::Forced(Style::Nintendo),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
@@ -964,6 +968,8 @@ mod prompt_style_tests {
         assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
         assert_eq!(asked("auto"), PromptsAsked::Auto);
         assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        assert_eq!(asked("pad"), PromptsAsked::Xbox, "the alias the #1157 thread gives");
+        assert_eq!(asked(" Pad "), PromptsAsked::Xbox);
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
@@ -1115,6 +1121,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
             "bottom-right" => Some("bottom-right"),
+            "below-status-bars" => Some("below-status-bars"),
             _ => None,
         }),
         ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {

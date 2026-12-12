@@ -41,6 +41,30 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+# An existing directory behind an absolute Wine drive path, for the archive mount.
+larp_wine_dir_on_host() {
+  local path="$1" prefix="$2" drive devices root tail
+  # The runtime trims outer whitespace and double quotes on configured paths.
+  while [[ "$path" == [[:space:]\"]* ]]; do path="${path:1}"; done
+  while [[ "$path" == *[[:space:]\"] ]]; do path="${path%?}"; done
+  [[ "$path" == [a-zA-Z]:[\\/]* ]] || return 0
+  drive="${path:0:1}"
+  devices="$prefix/pfx/dosdevices"
+  [[ -d "$devices" ]] || devices="$prefix/dosdevices"
+  root="$devices/${drive,,}:"
+  # Before Proton creates the prefix, larp_to_wine_path assumes its default Z: mapping.
+  if [[ ! -d "$devices" && "${drive,,}" == z ]]; then
+    root=/
+  fi
+  [[ -d "$root" ]] || return 0
+  tail="${path:2}"
+  # Resolve parent components within the drive before following its mapping.
+  tail="$(realpath -ms -- "${tail//\\//}")" || return 0
+  if [[ -d "$root$tail" ]]; then
+    larp_abspath "$root$tail"
+  fi
+}
+
 # Sources linux.env (variables already set in the environment keep their
 # values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
 # unset. One function, so that a `declare` in linux.env reaches the defaults.
@@ -779,11 +803,13 @@ larp_reexec_in_nix() {
 # screen mid-game. LARP_LINUX_INHIBIT_IDLE=0 turns this off.
 #
 # Two mechanisms, each one a no-op where it does not apply:
-#   * GNOME and KDE sessions (Wayland or X11): a session-bus inhibitor, held
-#     by gnome-session-inhibit / kde-inhibit. Such an inhibitor lasts only as
-#     long as the D-Bus connection that asked for it, so a one-shot `gdbus
-#     call` would release it at once; the tool stays up around a watchdog
-#     command that ends when this script does.
+#   * GNOME, KDE and COSMIC sessions (Wayland or X11): a session-bus
+#     inhibitor, held by gnome-session-inhibit / kde-inhibit, and on COSMIC
+#     (whose cosmic-idle reads only org.freedesktop.ScreenSaver, not logind's
+#     idle inhibitors) by linux/screensaver-inhibit.py. Such an inhibitor lasts
+#     only as long as the D-Bus connection that asked for it, so a one-shot
+#     `gdbus call` would release it at once; the tool stays up around a
+#     watchdog command that ends when this script does.
 #   * X11 sessions without a running session inhibitor: the X server's own
 #     screensaver and DPMS are switched off and put back to what `xset q`
 #     reported, for desktops without an inhibitor service (tiling window
@@ -925,7 +951,7 @@ larp_inhibit_idle_start() {
   fi
   larp_inhibit_idle_enabled || return 0
 
-  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool=""
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool="" missing=""
   desktop="${desktop^^}"
   local -a inhibitor=()
   case "$desktop" in
@@ -937,8 +963,19 @@ larp_inhibit_idle_start() {
       tool="kde-inhibit"
       inhibitor=(kde-inhibit --power --screenSaver)
       ;;
+    *:COSMIC:*)
+      # No common tool holds an org.freedesktop.ScreenSaver inhibitor, the
+      # only kind cosmic-idle reads; a small PyGObject helper does.
+      tool="screensaver-inhibit.py"
+      inhibitor=(python3 "$(larp_repo_root)/linux/screensaver-inhibit.py" "larp is running")
+      ;;
   esac
-  if [[ -n "$tool" ]] && command -v "$tool" >/dev/null 2>&1; then
+  if [[ "$tool" == "screensaver-inhibit.py" ]]; then
+    python3 -c 'from gi.repository import Gio' >/dev/null 2>&1 || missing="python3 with PyGObject (gi)"
+  elif [[ -n "$tool" ]]; then
+    command -v "$tool" >/dev/null 2>&1 || missing="$tool"
+  fi
+  if [[ -n "$tool" && -z "$missing" ]]; then
     # shellcheck disable=SC2016 # expanded by the inner bash
     "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" \
       >/dev/null 2>&1 &
@@ -952,7 +989,7 @@ larp_inhibit_idle_start() {
       printf 'info: %s exited at once, so it is not keeping the screen awake.\n' "$tool" >&2
     fi
   elif [[ -n "$tool" ]]; then
-    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$tool" >&2
+    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$missing" >&2
   fi
 
   # A desktop that holds an inhibitor manages the X server's settings itself;

@@ -105,8 +105,10 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
-/// budget under 10 GiB) are tagged [`Priority::Critical`], as the committed
+/// Whether the shared alias pool's heaps (`crate::poolheap`: a UMA host, or a
+/// card whose budget is under 10 GiB natively and under 16 GiB under
+/// Wine/Proton, unless `LARP_ALIAS_SHARE` says otherwise; see
+/// `crate::cardmem::share_pool`) are tagged [`Priority::Critical`], as the committed
 /// render targets and depth buffers they stand for are
 /// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
 /// `LARP_RESIDENCY_PRIORITY` on).

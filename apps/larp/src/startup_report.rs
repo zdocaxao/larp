@@ -10,6 +10,9 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail, ensure};
 
 const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+const EARLY_INPUT: &str = "larp_gpu::pipeline::make: pipelines: the title gets its input during warmup";
+const WARMUP_DONE: &str =
+    "larp_gpu::pipeline::make: pipelines: every queued one is made, startup warmup complete";
 const MARKERS: [(&str, &str); 4] = [
     (
         "D3D12 device ready",
@@ -265,9 +268,15 @@ fn summarize(log: &str) -> Result<String> {
         if scene.is_none() && events[3].is_some_and(|render| at >= render) {
             scene = scene_sample(message).map(|sample| (at, sample));
         }
+        // With the phase barrier, input release and cache totals are separate events.
+        if message.starts_with(WARMUP_DONE) {
+            fields = CACHE_FIELDS.map(|(key, _)| count(message, key));
+            continue;
+        }
         let Some(index) = MARKERS
             .iter()
             .position(|(_, prefix)| message.starts_with(prefix))
+            .or_else(|| message.starts_with(EARLY_INPUT).then_some(2))
         else {
             continue;
         };
@@ -279,7 +288,7 @@ fn summarize(log: &str) -> Result<String> {
             continue;
         }
         events[index] = Some(at);
-        if index == 2 {
+        if index == 2 && !message.starts_with(EARLY_INPUT) {
             fields = CACHE_FIELDS.map(|(key, _)| count(message, key));
         } else if index == 3 {
             render_wait = count(message, "ms");
@@ -361,7 +370,7 @@ fn summarize(log: &str) -> Result<String> {
         });
     }
     if fields[2] == Some(0) && fields[3] == Some(0) {
-        lines.push_str("  No pipelines were made without a blob and no shader cache misses were reported before input release.\n");
+        lines.push_str("  No pipelines were made without a blob and no shader cache misses were reported during warmup.\n");
     }
     if render_wait == Some(0) {
         lines.push_str("  No pipeline wait was recorded during render setup.\n");
@@ -394,6 +403,18 @@ mod tests {
         "2026-12-08T12:04:57.590264Z INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input created_without_blob=90274 shader_cache_misses=0\r\n",
         "2026-12-08T12:05:20.548661Z INFO larp_gpu::pipeline::make: pipelines: the title's render phases are built, it was held until every queued pipeline was made ms=0\r\n",
     );
+
+    #[test]
+    fn early_input_is_timed_separately_from_warmup_totals() {
+        let log = LOG.replace(
+            MARKERS[2].1,
+            &format!("{EARLY_INPUT} waiting=12\n2026-12-08T12:05:01.000000Z INFO {WARMUP_DONE}"),
+        );
+        let report = summarize(&log).unwrap();
+        assert!(report.contains("Earlier pipelines queued to menu input release: 1114.27 s"));
+        assert!(report.contains("Pipelines made without a blob: 90274"));
+        assert!(report.contains("The 22.96 s from input release to render setup"));
+    }
 
     #[test]
     fn reports_intervals_and_counters_without_copying_log_text() {

@@ -131,7 +131,7 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// write-combined heap and the graphics heap's region 3 commit, and the
 /// latter with flags 0x27. Write-combined, GPU read-write memory that only
 /// physical pages ever back.
-const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
+pub(crate) const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
 
 /// Who made a range of [`OWNED`] the GPU's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1045,7 +1045,7 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
     // the card's memory (64 KiB steps).
     let mut buffers = [0u64; 4];
     let mut buffer_ranges = Vec::new();
-    static DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_ALIAS_POOL_DUMP").is_some_and(|v| v == "1"));
+    static DUMP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_ALIAS_POOL_DUMP").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")));
     let mut window_ranges = Vec::new();
     for &(from, to) in &pool {
         for (start, len, window) in crate::shadow::owned_in(from as u64, to as u64) {
@@ -1909,6 +1909,23 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title places its pool at the same address again after a reset of
+    /// its renderer: a new placement, though the reservation's range is
+    /// held already (`crate::poolheap` lays the pool out anew for it).
+    #[test]
+    fn the_pool_reserved_again_at_the_same_address_is_a_new_placement() {
+        // Addresses no other test has, never read or written.
+        let (base, len) = (0x7100_0000_0000usize, 0x1000_0000usize);
+        let (kind, flags, protect) = POOL;
+        let before = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let first = pool_placements();
+        own(base, len, kind, flags, protect, false);
+        let second = pool_placements();
+        assert!(before < first && first < second, "{before} {first} {second}");
+        assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {

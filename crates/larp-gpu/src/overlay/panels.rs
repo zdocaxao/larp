@@ -15,11 +15,17 @@ pub enum Part {
 /// Each part's start variable and key in the menu's file.
 pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
 
+/// The words that hide a panel part: one shared list for both readers
+/// (`hidden()` at start, `set()` from the menu's file) and their tests,
+/// so the two paths cannot drift apart on a word.
+const OFF_WORDS: [&str; 4] = ["0", "off", "false", "no"];
+
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
 static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
-/// The corner: bit 0 the right side, bit 1 the bottom (`u8::MAX` unread).
+/// Corners 0–3 use bit 0 for right and bit 1 for bottom; 4 sits below the status bars.
 static CORNER: AtomicU8 = AtomicU8::new(u8::MAX);
+const BELOW_STATUS_BARS: u8 = 4;
 /// The shade's strength in percent (`u8::MAX` unread).
 static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The background's colour, an index into [`COLOURS`] (`u8::MAX` unread).
@@ -61,6 +67,7 @@ fn corner_of(value: &str) -> u8 {
         "top-right" | "right" => 1,
         "bottom-left" => 2,
         "bottom-right" => 3,
+        "below-status-bars" => BELOW_STATUS_BARS,
         _ => 0,
     }
 }
@@ -69,17 +76,17 @@ fn opacity_of(value: &str) -> u8 {
     value.trim().parse::<u32>().map_or(50, |p| p.min(100) as u8)
 }
 
-fn off(value: &str) -> bool {
-    matches!(value.trim(), "0" | "off" | "false")
-}
-
 fn hidden() -> u32 {
     let h = HIDDEN.load(Ordering::Acquire);
     if h != UNREAD {
         return h;
     }
     let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
-        Some(v) if off(&v) => acc | 1 << *part as u32,
+        Some(v)
+            if larp_core::switch::match_word(&v, &OFF_WORDS).is_some() =>
+        {
+            acc | 1 << *part as u32
+        }
         _ => acc,
     });
     let _ = HIDDEN.compare_exchange(UNREAD, read, Ordering::AcqRel, Ordering::Acquire);
@@ -91,14 +98,23 @@ pub fn shows(part: Part) -> bool {
     hidden() & 1 << part as u32 == 0
 }
 
-/// The corner: whether it is on the right, and whether at the bottom.
-pub fn sides() -> (bool, bool) {
+/// The placement selected in the menu, read from the environment on first use.
+fn position() -> u8 {
     let mut c = CORNER.load(Ordering::Relaxed);
     if c == u8::MAX {
         c = corner_of(&var("panel_corner").unwrap_or_default());
         CORNER.store(c, Ordering::Relaxed);
     }
-    (c & 1 != 0, c & 2 != 0)
+    c
+}
+
+/// Whether the panel is anchored to the right and bottom sides of the output.
+pub fn sides() -> (bool, bool) {
+    sides_of(position())
+}
+
+fn sides_of(position: u8) -> (bool, bool) {
+    (position & 1 != 0, position & 2 != 0)
 }
 
 /// The shade's strength behind the panels, 0 to 1.
@@ -140,18 +156,74 @@ pub fn set(key: &str, value: &str) -> bool {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1 << part as u32;
             let now = hidden();
-            let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
+            let hide = larp_core::switch::match_word(value, &OFF_WORDS).is_some();
+            let _ = HIDDEN.compare_exchange(
+                now,
+                if hide { now | bit } else { now & !bit },
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
     true
 }
 
-/// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
-/// `margin` from its edges (at the edge where it does not fit).
-pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
-    let (right, bottom) = sides();
+/// Places a panel at its saved screen position, limited to the available space.
+pub(crate) fn place(panel: (u32, u32), output: (u32, u32), margin: u32) -> (u32, u32) {
+    place_at(position(), panel, output, margin)
+}
+
+fn place_at(position: u8, (w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
+    if position == BELOW_STATUS_BARS {
+        // Match the default HUD's left inset and leave a gap below the status bars.
+        let x = width.div_ceil(60);
+        let y = (u64::from(height) * 7).div_ceil(48) as u32;
+        return (x.min(room_x), y.min(room_y));
+    }
+    let (right, bottom) = sides_of(position);
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
+            "no", "NO", "No", "nO",
+        ] {
+            assert!(
+                larp_core::switch::match_word(value, &OFF_WORDS).is_some(),
+                "{value:?} should hide the part"
+            );
+        }
+        for value in ["", "1", "on", "true", "yes"] {
+            assert!(
+                larp_core::switch::match_word(value, &OFF_WORDS).is_none(),
+                "{value:?} should show the part"
+            );
+        }
+    }
+
+    #[test]
+    fn below_status_bars_scales_and_stays_on_screen() {
+        let position = corner_of("below-status-bars");
+        assert_eq!(place_at(position, (350, 48), (2560, 1440), 22), (43, 210));
+        assert_eq!(place_at(position, (260, 36), (1920, 1080), 16), (32, 158));
+        assert_eq!(place_at(position, (399, 195), (400, 200), 3), (1, 5));
+        assert_eq!(place_at(position, (400, 200), (320, 180), 3), (0, 0));
+    }
+
+    #[test]
+    fn corner_presets_keep_their_margins() {
+        assert_eq!(place_at(corner_of("top-left"), (350, 48), (2560, 1440), 22), (22, 22));
+        assert_eq!(place_at(corner_of("top-right"), (350, 48), (2560, 1440), 22), (2188, 22));
+        assert_eq!(place_at(corner_of("bottom-left"), (350, 48), (2560, 1440), 22), (22, 1370));
+        assert_eq!(place_at(corner_of("bottom-right"), (350, 48), (2560, 1440), 22), (2188, 1370));
+    }
 }

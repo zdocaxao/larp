@@ -38,6 +38,118 @@ pub enum Operand {
     },
 }
 
+/// Inline small operand buffer (2 for SOP/DS, 4 for VALU), eliminating
+/// per-instruction heap `Vec<Operand>` allocations during decoding.
+#[derive(Clone, Copy)]
+pub struct SmallOps<const N: usize> {
+    items: [Operand; N],
+    len: u8,
+}
+
+impl<const N: usize> SmallOps<N> {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            items: [Operand::Const(0); N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, op: Operand) {
+        let idx = usize::from(self.len);
+        assert!(idx < N, "SmallOps<{N}> overflow");
+        self.items[idx] = op;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Operand] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [Operand] {
+        let len = usize::from(self.len);
+        &mut self.items[..len]
+    }
+}
+
+impl<const N: usize> Default for SmallOps<N> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const N: usize> std::ops::Deref for SmallOps<N> {
+    type Target = [Operand];
+    #[inline]
+    fn deref(&self) -> &[Operand] {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for SmallOps<N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Operand] {
+        self.as_mut_slice()
+    }
+}
+
+impl<const N: usize> PartialEq for SmallOps<N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> Eq for SmallOps<N> {}
+
+impl<const N: usize> std::fmt::Debug for SmallOps<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<const N: usize, const K: usize> From<[Operand; K]> for SmallOps<N> {
+    #[inline]
+    fn from(ops: [Operand; K]) -> Self {
+        const { assert!(K <= N) };
+        let mut out = Self::empty();
+        out.items[..K].copy_from_slice(&ops);
+        out.len = K as u8;
+        out
+    }
+}
+
+impl<'a, const N: usize> IntoIterator for &'a SmallOps<N> {
+    type Item = &'a Operand;
+    type IntoIter = std::slice::Iter<'a, Operand>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a, const N: usize> IntoIterator for &'a mut SmallOps<N> {
+    type Item = &'a mut Operand;
+    type IntoIter = std::slice::IterMut<'a, Operand>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl<const N: usize> IntoIterator for SmallOps<N> {
+    type Item = Operand;
+    type IntoIter = std::iter::Take<std::array::IntoIter<Operand, N>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(usize::from(self.len))
+    }
+}
+
 /// Operand code of `null` (no register; reads as 0).
 pub const NULL: u8 = 125;
 const VCC: u8 = 106;
@@ -55,7 +167,7 @@ pub enum Fields {
     /// SOP1, SOP2, SOPC, SOPK; `imm` is SOPK's 16-bit immediate.
     Sop {
         dst: Option<Operand>,
-        src: Vec<Operand>,
+        src: SmallOps<2>,
         imm: Option<u16>,
     },
     /// The 16-bit immediate: branch offset in dwords, wait counts, message...
@@ -81,7 +193,7 @@ pub enum Fields {
     Ds {
         dst: Option<Operand>,
         addr: Option<Operand>,
-        data: Vec<Operand>,
+        data: SmallOps<2>,
         offset0: u8,
         offset1: u8,
         gds: bool,
@@ -146,7 +258,7 @@ pub struct Valu {
     pub carry: Option<Operand>,
     /// In operand order, including the implicit VCC of VOP2 `v_cndmask_b32`
     /// and carry-in, and the literal of `v_madmk`/`v_madak` forms.
-    pub src: Vec<Operand>,
+    pub src: SmallOps<4>,
     /// Bit i applies to `src[i]`. For VOP3P, `neg` is the low half's.
     pub neg: u8,
     pub abs: u8,
@@ -201,12 +313,12 @@ impl Instruction {
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, dst);
                 let ssrc = |shift: u32, dwords| source(w0 >> shift & 0xFF, dwords, w1);
                 let (dst, src) = match self.encoding {
-                    Encoding::Sop2 => (Some(sdst), vec![ssrc(0, src0), ssrc(8, src1)]),
-                    Encoding::Sopc => (None, vec![ssrc(0, src0), ssrc(8, src1)]),
+                    Encoding::Sop2 => (Some(sdst), SmallOps::from([ssrc(0, src0), ssrc(8, src1)])),
+                    Encoding::Sopc => (None, SmallOps::from([ssrc(0, src0), ssrc(8, src1)])),
                     _ => match name {
-                        "s_getpc_b64" => (Some(sdst), vec![]),
-                        "s_setpc_b64" | "s_rfe_b64" => (None, vec![ssrc(0, src0)]),
-                        _ => (Some(sdst), vec![ssrc(0, src0)]),
+                        "s_getpc_b64" => (Some(sdst), SmallOps::empty()),
+                        "s_setpc_b64" | "s_rfe_b64" => (None, SmallOps::from([ssrc(0, src0)])),
+                        _ => (Some(sdst), SmallOps::from([ssrc(0, src0)])),
                     },
                 };
                 Fields::Sop {
@@ -218,15 +330,15 @@ impl Instruction {
             Encoding::Sopk => {
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, 1 + u8::from(name == "s_call_b64"));
                 let (dst, src) = match name {
-                    "s_setreg_imm32_b32" => (None, vec![Operand::Literal(w1)]),
-                    "s_version" => (None, vec![]),
+                    "s_setreg_imm32_b32" => (None, SmallOps::from([Operand::Literal(w1)])),
+                    "s_version" => (None, SmallOps::empty()),
                     n if n.starts_with("s_cmpk_")
                         || n.starts_with("s_waitcnt_")
                         || n == "s_setreg_b32" =>
                     {
-                        (None, vec![sdst])
+                        (None, SmallOps::from([sdst]))
                     }
-                    _ => (Some(sdst), vec![]),
+                    _ => (Some(sdst), SmallOps::empty()),
                 };
                 Fields::Sop {
                     dst,
@@ -312,12 +424,14 @@ impl Instruction {
                 } else {
                     1
                 };
+                let mut ds_data = SmallOps::empty();
+                for i in 0..data {
+                    ds_data.push(vector(w1 >> (8 + 8 * i) & 0xFF, ty));
+                }
                 Fields::Ds {
                     dst: returns.then(|| vector(w1 >> 24, ty * (1 + u8::from(pair)))),
                     addr: (!no_addr).then(|| vector(w1 & 0xFF, 1)),
-                    data: (0..data)
-                        .map(|i| vector(w1 >> (8 + 8 * i) & 0xFF, ty))
-                        .collect(),
+                    data: ds_data,
                     offset0: w0 as u8,
                     offset1: (w0 >> 8) as u8,
                     gds: bit(w0, 17),
@@ -518,22 +632,22 @@ impl Instruction {
                             VCC
                         };
                         v.dst = v.dst.or(Some(scalar(mask, lanes)));
-                        v.src = vec![op0, op1];
+                        v.src = SmallOps::from([op0, op1]);
                     }
                     Encoding::Vop1 => {
                         v.dst = Some(valu_dst(name, w0 >> 17 & 0xFF, dst_n));
-                        v.src = vec![op0];
+                        v.src = SmallOps::from([op0]);
                     }
                     _ => {
                         v.dst = Some(vector(w0 >> 17 & 0xFF, dst_n));
                         v.src = match name {
                             n if n.ends_with("mk_f32") || n.ends_with("mk_f16") => {
-                                vec![op0, Operand::Literal(ext), op1]
+                                SmallOps::from([op0, Operand::Literal(ext), op1])
                             }
                             n if n.ends_with("ak_f32") || n.ends_with("ak_f16") => {
-                                vec![op0, op1, Operand::Literal(ext)]
+                                SmallOps::from([op0, op1, Operand::Literal(ext)])
                             }
-                            _ => vec![op0, op1],
+                            _ => SmallOps::from([op0, op1]),
                         };
                         if carry_in {
                             v.src.push(scalar(VCC, lanes));
@@ -564,22 +678,21 @@ impl Instruction {
                     _ if VOP3_TWO_SOURCES.contains(&name) => 2,
                     _ => 3,
                 };
-                v.src = (0..count)
-                    .map(|i| {
-                        let code = field(i as u32);
-                        if i == 0 && name.starts_with("v_interp_") {
-                            Operand::Attr {
-                                index: (code & 0x3F) as u8,
-                                chan: (code >> 6 & 3) as u8,
-                                high: code >> 8 & 1 == 1,
-                            }
-                        } else if i == 2 && carry_in {
-                            source(code, lanes, w(2))
-                        } else {
-                            source(code, src_n[i], w(2))
+                for i in 0..count {
+                    let code = field(i as u32);
+                    let op = if i == 0 && name.starts_with("v_interp_") {
+                        Operand::Attr {
+                            index: (code & 0x3F) as u8,
+                            chan: (code >> 6 & 3) as u8,
+                            high: code >> 8 & 1 == 1,
                         }
-                    })
-                    .collect();
+                    } else if i == 2 && carry_in {
+                        source(code, lanes, w(2))
+                    } else {
+                        source(code, src_n[i], w(2))
+                    };
+                    v.src.push(op);
+                }
                 v.clamp = w0 >> 15 & 1 == 1;
                 v.neg = (w1 >> 29) as u8;
                 if self.encoding == Encoding::Vop3p {

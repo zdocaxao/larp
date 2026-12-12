@@ -13,9 +13,57 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-1073741819`** | `0xC0000005` | Access violation | Check the unhandled exception in `crashes.log`. For `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B. For `larp-image-…dll+0x56edab` reading `0xe` on Windows, see section 2F. |
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
 | **`-1073741515`** | `0xC0000135` | Windows could not find a DLL that `larp.exe` needs to start | Install the [Microsoft Visual C++ 2015-2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe), then start Larp again. Restart Windows only if the installer asks. Don't download single DLL files from other sites. If it still happens, start `series-s.cmd` or `series-x.cmd` from a complete FULL package instead of a third-party launcher, and say in your report whether that works. |
-| **`78`** | `0x4E` | larp's own stop: the GPU lacks a capability larp needs (`host device: unsupported GPU` in `play.log`). Either it does not support `SV_Barycentrics` or mesh shaders (SM 6.6), or it has no DirectX ray tracing | Not supported (see the GTX 10-Series entry in section 4). If the log line names `SV_Barycentrics` or mesh shaders, nothing bypasses it: there is no fallback. Only for the ray tracing stop does `LARP_ALLOW_NO_RT=1` run anyway; expect a crash in 3D scenes. Under Wine/Proton these answers come from vkd3d-proton: keep it and the Vulkan driver current, and check `VKD3D_CONFIG` for `nodxr`. |
+| **`78`** | `0x4E` | larp's own stop: the GPU lacks a capability larp needs (`host device: unsupported GPU` in `play.log`). Either it does not support `SV_Barycentrics` or mesh shaders (SM 6.6), or it has no DirectX ray tracing | Not supported (see the GTX 10-Series entry in section 4). If the log line names `SV_Barycentrics` or mesh shaders, nothing bypasses it: there is no fallback. Only for the ray tracing stop does `LARP_ALLOW_NO_RT=1` run anyway; expect a crash in 3D scenes. Under Wine/Proton these answers come from vkd3d-proton: keep it and the Vulkan driver current, and check `VKD3D_CONFIG` for `nodxr`. `host device: no usable D3D12 device` means no adapter could be used at all (the reason is in brackets, e.g. no enhanced barriers): update the GPU driver, run on the discrete GPU, and keep the `Larp\bin\D3D12\D3D12Core.dll` the package ships. `host device: the D3D12 device was made, but ... failed` names a setup step (a queue, fence or event) and its HRESULT: that is no missing feature; update the driver, and report it with `play.log` if it repeats. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 | **`-805306369`** | `0xCFFFFFFF` | Windows ended `larp.exe` after it stopped responding ("larp.exe is not responding" closed, by you or by Windows): a **hang**, not a crash, so there is no crash address | Before closing the window, wait about 30 s: if the title's own watchdog ends it first, the exit is `0x80000003` at `+0x2215c35`/`+0x23cf683` (section 3), and with `set LARP_STACKS_AT_KILL=1` `play.log` shows what every thread was stuck on. Report with `larp zip-logs`, the last lines of `play.log`, what you were doing, and whether sound kept playing. |
+
+---
+
+## Safe Mode (Crash Recovery)
+
+Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon after loading, before deleting `Larp\cache` or reporting the crash. It starts the same title with the optional pieces that are the usual suspects turned off and with conservative memory budgets, so a crash caused by one of them can be told from one this PC cannot run at all.
+
+### What it turns off
+
+| Override | Effect |
+|---|---|
+| `LARP_NO_MODS=1` | No `.dll` / `.asi` mods from `mods\`. |
+| `LARP_MFG_UNLOCKER=0`, `LARP_MFG_UNLOCKER_DLL=` | The MFG Unlocker loader is not asked for and no external DLL is named. Safe Mode suppresses larp's own mod/MFG loading, **not every third-party DLL Windows can load**: a `winmm.dll` proxy beside `larp.exe` can still be loaded by NVIDIA's API even with the mod loader off. Remove that file if it is the suspect. |
+| `LARP_FRAME_GENERATION=off` | No generated frames, so the frame-generation path is not used. |
+| `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
+| `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |
+
+When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept.
+
+`--safe-strict` (`LARP_SAFE_STRICT=1`) adds:
+
+| Override | Effect |
+|---|---|
+| `LARP_UPSCALER=off` | The title's own upscaler path; no DLSS/FSR/DittoSR. |
+| `LARP_SHADER_REPLACE=0` | Every shader as translated; no replacement shaders. |
+
+`LARP_AGILITY=0` is **not** part of strict: the Agility SDK runtime is chosen before the command line is read. Set `LARP_AGILITY=0` in the environment yourself if you need to bisect a device removal on Windows' own D3D12 runtime.
+
+The first Safe Mode start compiles pipelines again, because its cache starts empty. Later Safe Mode starts reuse it.
+
+`larp run` also remembers an unclean end across starts. Before it starts the title it writes `<cache>\safe-mode.marker` with the title executable's path, size and modification time, and removes it when the run returns. If the process is killed, the next start of that same executable runs Safe Mode once and says so in the banner (`the previous run ... ended without a clean exit`). A rebuilt or updated title has a different identity, so an old marker is cleared and the launch is normal. The write is atomic (a temporary file in the same folder, synced, then renamed over the marker), and a truncated or corrupt marker is treated as absent and cleared, never as a crash.
+
+### How to run it
+
+- In a shell, from the `Larp` folder:
+  ```powershell
+  & bin\larp.exe run "<game_exe>" --execute --safe
+  # or the stricter one:
+  & bin\larp.exe run "<game_exe>" --execute --safe-strict
+  ```
+- With the launchers: **`6-Play-Safe-Mode.bat`** runs normally first and, if that exits non-zero, runs once more with `LARP_SAFE_MODE=1`. It prints both log paths.
+- From any launcher or script, set `LARP_SAFE_MODE=1` (or `LARP_SAFE_STRICT=1`) before `larp.exe run`.
+
+Every override, its reason, and the budgets and console in effect are printed at the top of the run and written to `logs\play.log`, starting with `SAFE MODE`. If the title still crashes in Safe Mode, the log and the crash address are what to report:
+
+1. Attach `logs\play.log` (or `bin\larp.exe zip-logs`), including the `SAFE MODE` lines.
+2. Say whether it was `--safe` or `--safe-strict`, and whether the normal start crashed differently.
+3. From `data\<title id>\crashes.log`, include the `#0` line with the `+0x...` offset (see section 3 below).
 
 ---
 
@@ -46,7 +94,8 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - In `options.ini`, leave `stream_budget` unset on 8 GB cards (in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default; automatic there — see the [setup guide](setup-and-quickstart.md)'s table) to prevent VRAM eviction hangs during world entry; on 10 GB cards `stream_budget = 2500` remains the manual starting point; on 12 GB cards use the 12 GB row in the [setup guide](setup-and-quickstart.md) (`3000` when using Series X). A manual value replaces the automatic one: it can lower the title's budget but never raise it (below the automatic value it pins lower; above it, it gives back the withheld memory). That automatic value is the sane default on 8 GB, not yet measured there — if you see trouble with it unset, report it rather than assuming your config is wrong.
+  - **Removed a few seconds after entering the world, every run (`0x887A0006`):** set `LARP_NO_LIVE_QUADS=all` (off by default) to translate the pixel shaders that triggered this in another form (#353). The log says so at start: `shader translation: killed pixels leave at the kill, not with their quad`; without the variable that line is not there. The first start after updating translates the shaders and recompiles most pipelines once.
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
@@ -68,7 +117,7 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
 - **If a host device was created successfully**, investigate why the texture/readback copy could not be made:
   - Scroll up above the final `ERROR` in `play.log` for a `WARN` line saying `no host texture`, which includes the creation error, resource description, and layout; include that line in bug reports.
   - **Laptops & desktop CPUs with an iGPU:** set `Larp\bin\larp.exe` to **High Performance** in **Windows Settings > System > Display > Graphics** so Windows does not route it to integrated graphics.
-  - **Tight VRAM on 6–8 GB GPUs:** use **`series-s.cmd`** (not `series-x.cmd`), keep `stream_budget = default` (on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks one-third of the smaller of dedicated VRAM and the process's current card budget) or set `stream_budget = 2500` for 8–12 GB cards in `Larp\options.ini` (consistent with section 2A; avoid pinning overly low manual values unless testing 6 GB cards), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - **Tight VRAM on 6–8 GB GPUs:** use **`series-s.cmd`** (not `series-x.cmd`), keep `stream_budget = default` (on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks one-third of the smaller of dedicated VRAM and the process's current card budget) or set `stream_budget = 2500` for 8–12 GB cards in `Larp\options.ini` (consistent with section 2A; never set it below the automatic value, which starves streaming and can crash at `+0x2279daa`, section 3; on 6 GB cards lower **Texture Detail** in `F10` instead), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
   - **Windows commit pressure:** press `Win+R`, run `SystemPropertiesPerformance.exe`, then open **Advanced > Virtual memory** and choose **System managed size** on an SSD with free space.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
@@ -86,7 +135,7 @@ These steps apply when the unhandled exception in `crashes.log` names `amdxc64.d
 
 Look for an unhandled exception at `larp-image-b99f876b74d4a77f.dll+0x56edab` reading `0xe`. Windows logs from the RX 6600, RX 9070 XT and GeForce RTX 3060 12 GB share the next two title frames, `+0x258e252` and `+0x1def3d3`. On the RX 9070 XT and RTX 3060, the startup pipeline queue had already drained. [RX 6600 report](https://github.com/larpcity/larp/issues/1618) · [RX 9070 XT logs](https://github.com/larpcity/larp/issues/2559#issuecomment-7488571634) · [RTX 3060 log](https://github.com/larpcity/larp/issues/4606)
 
-On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` means the guard setting is on. It handles near-null access violations in `amdxc64.dll` while a pipeline worker is compiling. For a matching title-image read, attach the output of `bin\larp.exe zip-logs` to [tracking issue #2801](https://github.com/larpcity/larp/issues/2801) with the build commit and the point at which the crash occurred. The cause is still under investigation.
+On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` means the guard setting is on; on later builds the guard is off unless `LARP_COMPILER_GUARD=1`, and the message ends in `(LARP_COMPILER_GUARD is on)`. It handles near-null access violations in `amdxc64.dll` while a pipeline worker is compiling. For a matching title-image read, attach the output of `bin\larp.exe zip-logs` to [tracking issue #2801](https://github.com/larpcity/larp/issues/2801) with the build commit and the point at which the crash occurred. The cause is still under investigation.
 
 ---
 
@@ -118,11 +167,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
 - **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool larp gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
-- **Fix:** Fixed on the v1.3.1 release line from v1.3.1-rc.3: the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
+- **Fix:** Fixed on the v1.3.1 release lines from v1.3.1-rc.3 (v1.3.1-linux-rc.3 on Linux): the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
 
-### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤10 GB Cards)
-- **Cause:** On cards whose DXGI local budget is under 10 GiB, larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
-- **Workaround:** Set `LARP_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (Cards under 10 GB, or 16 GB under Wine/Proton)
+- **Cause:** On cards whose DXGI local budget is under 10 GiB (under 16 GiB with Wine/Proton), and on UMA hosts (APUs), larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write could sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)). Such targets are now given zeros first.
+- **Workaround:** If such artifacts still appear, set `LARP_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
 ### `+0x2219650` — Crashes During Boot Screens
 
@@ -161,9 +210,11 @@ If you hit this breakpoint with another signature, attach the archive from `bin\
   4. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD (one report was nearly out of commit at the crash).
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
-- **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
-- **To see what stalled:** `set LARP_STACKS_AT_KILL=1` prints every thread's stack at the kill. **To ride out a stall:** `set LARP_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
-- **Fix:** Simply relaunch — already-compiled pipeline blobs in `Larp\cache` are kept, so the next start picks up right where it left off.
+The title's watchdog ends the run after about 30 seconds without progress. The crash address identifies where the watchdog fired. To find the blocked operation, check the thread stacks and the preceding lines in `play.log`.
+
+- For an earlier snapshot, set `LARP_STALL_S=5` before launch. Look for `no frame begun` in the log. On `main` since #5891 the watcher requests stacks after 5 seconds without a new frame. In v1.3.1 it waits for the second report at 15 seconds. The watcher dumps stacks only once per run, so an earlier stall may already have used the snapshot.
+- To capture stacks when the watchdog fires, set `LARP_STACKS_AT_KILL=1`. Record the full stack, including whether `+0x23cf683` appears above `+0x2215c35`. Check the render thread's waits as well as the main thread's.
+- If the log shows pipeline compilation, relaunching can reuse completed blobs in `Larp\cache`. Setting `LARP_TITLE_WATCHDOG=0` lets a long stall continue, but a permanent hang will then need to be ended manually.
 
 ---
 
@@ -193,7 +244,7 @@ If you hit this breakpoint with another signature, attach the archive from `bin\
 - **Linux / Proton (`vkd3d-proton`):**
   - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
   - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.
-  - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LARP_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://github.com/larpcity/larp/issues/897)). Treat this as a per-system workaround, not a new default: `LARP_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
+  - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory fills during play (F9's VRAM row reaches its budget, then the frame rate drops and stays low), first set `LARP_ALIAS_SHARE=1` in `linux.env`. Sharing the alias pool is on by default only on cards with a budget under 10 GiB; on one RTX 4070 SUPER it lowered card memory in play by about 1 GB, and a busy area that had dropped to 11–15 fps stayed at 22–30 fps. If the water fringes or Focus blocks described under [Green/Red Fringes Along Water Edges](#greenred-fringes-along-water-edges-or-colored-blocks-in-focus-10-gb-cards) appear, set it back to `0`. If card memory is still exhausted while entering the world, try `LARP_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://github.com/larpcity/larp/issues/897)). Treat this as a per-system workaround, not a new default: `LARP_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
   - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** set `LARP_PIPELINE_BLOBS=0` in `linux.env` (skips disk blob deserialization while keeping `created-pipelines.bin` and Mesa's cache).
   - **AMD RADV copy queue (opt-in, `#498`):** set `LARP_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
   - **AMD RADV compute ring timeout (`ring comp_1.1.0 timeout` after 10–90 min, `#4402`):** `journalctl -k` shows `amdgpu: ring comp_1.1.0 timeout` followed by a `vkd3d_queue` crash, traced to vkd3d-proton's zero-fill allocation clears. As a per-system diagnostic/workaround, export `VKD3D_CONFIG=memory_allocator_skip_clear` (combine with existing flags via comma if `VKD3D_CONFIG` is already set). In controlled A/B runs on an RX 7800 XT (Mesa 26.3.1, vkd3d-proton 3.2), this eliminated compute-ring hangs across 200+ minutes of play. Treat as an opt-in workaround, not a default.
@@ -220,7 +271,7 @@ If you hit this breakpoint with another signature, attach the archive from `bin\
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
-  - It's a saved setting, not your save file: press **F7** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
+  - It's a saved setting, not your save file: press **F7** (or use the in-game camera prompt) to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
   - Try in order: in-game RT Local Shadows on **Low**, `series-s.cmd` (its shadow setup differs), and F10 *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
   - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, Series X & S):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
@@ -238,6 +289,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    ```powershell
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
    ```
+   On Linux/Proton, run `./linux/run.sh --zip-logs` from the extracted Linux package root instead. Do not invoke `bin/larp.exe zip-logs` directly: the wrapper sets the Wine paths and writable Pressure Vessel mounts needed for collection.
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
@@ -268,6 +320,8 @@ launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<pa
 - `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
 
 No computer name, account name or serial number is written.
+
+`zip-logs` leaves out the memory dumps (`crash-*.dmp`, next to `crashes.log` in `Larp\data\<title>\`). A dump can hold account names, paths and tokens from the game's memory, so **don't attach one to a public issue**. If a maintainer asks for it, share it privately.
 
 ### "does not translate" lines
 

@@ -15,6 +15,26 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// `println!` and `eprintln!` for this crate, over `larp_core::out`: the
+/// standard ones panic when the write fails (a closed pipe, a full disk),
+/// which from a hook the title calls ends the game. Defined before the
+/// modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::larp_core::out::stdout(format_args!($($line)*))
+    };
+}
+// (In some builds only the tests say a line to the standard error.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::larp_core::out::stderr(format_args!($($line)*))
+    };
+}
+
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -30,7 +50,9 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod vkqueue;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 mod copyheaps;
 pub mod heapfeed;
@@ -62,6 +84,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -148,13 +171,19 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, erase_background, is_title_window,
-    on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
-    presentation_hwnd, set_borderless, window_destroyed,
+    WindowMessageHandler, alt_enter, device_removed, dispatch_presenter_message, erase_background,
+    is_title_window, log_removal_context, on_alt_enter, on_every_report, on_failure,
+    on_frame_thread, on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless,
+    window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+
+#[doc(hidden)]
+pub fn manifest_pipeline_sources() -> &'static [(&'static str, &'static str)] {
+    pipeline::PIPELINE_SOURCES
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
@@ -220,5 +249,15 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+#[cfg(windows)]
+pub fn host_is_uma() -> bool {
+    host::is_uma_if_ready()
+}
+
+#[cfg(not(windows))]
+pub fn host_is_uma() -> bool {
+    false
+}
 
 pub mod hud_layout;

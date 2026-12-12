@@ -281,9 +281,9 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 }
 
 /// The environment's value for `s`, if a variable fixes it.
-fn env(s: &Setting) -> Option<(String, f64)> {
+fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
     let var = s.env?;
-    env_with(s, var, &|name| std::env::var(name).ok())
+    env_with(s, var, &|name| std::env::var(name).ok(), rejected)
 }
 
 /// [`env`] with the variable's text taken by `lookup` (a closure, so a test
@@ -292,11 +292,12 @@ fn env_with(
     s: &Setting,
     var: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
+    rejected: &mut Vec<String>,
 ) -> Option<(String, f64)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         // The first variable that is set and whose trimmed text is a value
         // this option takes; empty/blank values are treated as unset, and
-        // an invalid value logs a warning under its own variable name before
+        // an invalid value is reported under its own variable name before
         // falling through so a valid `LARP_RESOLUTION` still counts.
         for name in ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var] {
             let Some(raw) = lookup(name) else {
@@ -309,10 +310,10 @@ fn env_with(
             if let Some(value) = output_size_value(s, trimmed) {
                 return Some((trimmed.to_owned(), value));
             }
-            tracing::warn!(
-                "settings: {name}={trimmed} is not a value this option takes ({}), not used",
+            rejected.push(format!(
+                "{name}={trimmed:?} (accepted: {})",
                 env_values(s)
-            );
+            ));
         }
         return None;
     } else {
@@ -357,6 +358,13 @@ fn env_with(
         },
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // Also the switch's old numbers, which the documented variable
+        // takes: 0 off, 1 on.
+        Target::AntiLag2 => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -404,10 +412,11 @@ fn env_with(
         // as the start options' variables take it (`extra::env_chooses`).
         None if text.trim().is_empty() => None,
         None => {
-            tracing::warn!(
-                "settings: {var}={text} is not a value this option takes ({}), not used",
+            rejected.push(format!(
+                "{var}={:?} (accepted: {})",
+                text.trim(),
                 env_values(s)
-            );
+            ));
             None
         }
     }
@@ -448,6 +457,7 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
@@ -466,6 +476,18 @@ fn env_values(s: &Setting) -> String {
     }
 }
 
+/// The single warning emitted for rejected environment overrides; none if there are no rejections.
+fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
+    if rejected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "settings: ignored {} invalid environment overrides: {}. See the startup settings summary for the values used.",
+        rejected.len(),
+        rejected.join("; ")
+    ))
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -476,6 +498,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -546,6 +569,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
@@ -791,6 +815,7 @@ pub fn load(path: PathBuf) {
         }
     }
     let file = file::File::parse(&text);
+    let mut rejected = Vec::new();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -799,9 +824,12 @@ pub fn load(path: PathBuf) {
             running: None,
             queued: None,
             title: None,
-            env: env(def),
+            env: env(def, &mut rejected),
         })
         .collect();
+    if let Some(warning) = invalid_environment_warning(&rejected) {
+        tracing::warn!("{}", warning);
+    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -1194,6 +1222,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -1248,6 +1277,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -1814,6 +1844,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn antilag2_takes_its_two_values_by_text_or_number() {
+        let s = SETTINGS.iter().find(|s| s.key == "antilag2").expect("the anti-lag option");
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "boost"), None);
+    }
+
     /// `upscaler_mode` read from a variable of its own, so no other test
     /// or the user's environment can race it.
     fn scale_from_env(value: &str) -> Option<(String, f64)> {
@@ -1828,7 +1868,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(VAR, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
@@ -1841,7 +1881,7 @@ mod tests {
         let s = Setting { env: Some(var), ..*def };
         // SAFETY: only the one test that names this variable reads or writes it.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s).map(|(_, v)| v);
+        let got = env(&s, &mut Vec::new()).map(|(_, v)| v);
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -1852,7 +1892,7 @@ mod tests {
         for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
-            assert!(env(def).is_none(), "{key}");
+            assert!(env(def, &mut Vec::new()).is_none(), "{key}");
         }
     }
 
@@ -1935,7 +1975,7 @@ mod tests {
         };
         // SAFETY: only this test reads or writes this variable.
         unsafe { std::env::set_var(var, value) };
-        let got = env(&s);
+        let got = env(&s, &mut Vec::new());
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
@@ -2084,12 +2124,52 @@ mod tests {
             env: Some("LARP_RESOLUTION"),
             ..*def
         };
-        env_with(&s, "LARP_RESOLUTION", &|name| {
-            lookup
-                .iter()
-                .find(|(n, _)| *n == name)
-                .and_then(|(_, v)| v.map(str::to_owned))
-        })
+        env_with(
+            &s,
+            "LARP_RESOLUTION",
+            &|name| lookup.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.map(str::to_owned)),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn invalid_environment_overrides_are_reported_with_rejected_and_accepted_values() {
+        let lookup = |name: &str| {
+            Some(match name {
+                "LARP_NATIVE_OUTPUT" => "960x540",
+                "LARP_RESOLUTION" => "720p",
+                "LARP_UPSCALER_SCALE" => "ultra-performance",
+                "LARP_FRAME_GENERATOR" => "off",
+                "LARP_TEXTURE_DETAIL" => "3",
+                _ => return None,
+            }.to_owned())
+        };
+        let mut rejected = Vec::new();
+        for (var, accepted) in [
+            ("LARP_RESOLUTION", Some("720p")),
+            ("LARP_UPSCALER_SCALE", None),
+            ("LARP_FRAME_GENERATOR", None),
+            ("LARP_TEXTURE_DETAIL", None),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.env == Some(var)).expect("setting exists");
+            let result = env_with(s, var, &lookup, &mut rejected);
+            assert_eq!(result.as_ref().map(|(text, _)| text.as_str()), accepted, "{var}");
+        }
+        assert_eq!(rejected.len(), 4);
+        // Check the exact warning payload for both rejected and accepted values.
+        assert!(super::invalid_environment_warning(&[]).is_none());
+        let warning = super::invalid_environment_warning(&rejected).expect("rejections produce a warning");
+        for (entry, (var, rejected_value, accepted_value)) in rejected.iter().zip([
+            ("LARP_NATIVE_OUTPUT", "960x540", "1280x720"),
+            ("LARP_UPSCALER_SCALE", "ultra-performance", "ultra performance"),
+            ("LARP_FRAME_GENERATOR", "off", "fsr"),
+            ("LARP_TEXTURE_DETAIL", "3", "2 levels down"),
+        ]) {
+            assert!(entry.starts_with(var), "{entry}");
+            assert!(entry.contains(rejected_value), "{entry}");
+            assert!(entry.contains(accepted_value), "{entry}");
+            assert!(warning.contains(entry), "{warning}");
+        }
     }
 
     /// A variable that is set and valid still wins in the documented order:

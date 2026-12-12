@@ -91,6 +91,27 @@ pub fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }
 
+/// A non-negative decimal integer, saturating at `u128::MAX`: a positive
+/// value past the width is still an enormous value (callers cap it to
+/// their own bound), not malformed input. Malformed (empty, negative,
+/// non-digit) reads as `None`, so the caller falls back to its default.
+/// Surrounding whitespace and one leading `+` go, as elsewhere.
+pub fn parse_saturating_u128(raw: &str) -> Option<u128> {
+    let v = raw.trim();
+    let v = v.strip_prefix('+').unwrap_or(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for b in v.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.saturating_mul(10).saturating_add(u128::from(b - b'0'));
+    }
+    Some(acc)
+}
+
 /// Returns `dir` as an absolute path, creating it, after checking that it is
 /// outside the source tree: a cache folder kept elsewhere than under the
 /// cache's root.
@@ -179,6 +200,26 @@ mod tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn saturating_decimal_parse_saturates_and_rejects_malformed() {
+        assert_eq!(parse_saturating_u128("0"), Some(0));
+        assert_eq!(parse_saturating_u128("  +42 "), Some(42));
+        assert_eq!(parse_saturating_u128("18446744073709551615"), Some(u64::MAX as u128));
+        // Past the width is still enormous, never a fallback.
+        assert_eq!(parse_saturating_u128("18446744073709551616"), Some(18446744073709551616));
+        assert_eq!(
+            parse_saturating_u128("340282366920938463463374607431768211455"),
+            Some(u128::MAX)
+        );
+        assert_eq!(
+            parse_saturating_u128("340282366920938463463374607431768211456"),
+            Some(u128::MAX)
+        );
+        for bad in ["", " ", "+", "-1", "1.5", "12x", "x12"] {
+            assert_eq!(parse_saturating_u128(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

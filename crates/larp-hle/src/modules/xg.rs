@@ -109,6 +109,27 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    // The title immediately calls the 64 KiB tiling slot for this 1D probe
+    // without checking the HRESULT (#6242). Give just this probe a one-byte
+    // element and one mip, keeping the requested display swizzle.
+    let desc = match desc {
+        ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout,
+            flags: 0x300000,
+        } if layout == SWIZZLED | Swizzle::SW_64KB_D.0 => {
+            ResourceDesc { format: 61, mips: 1, ..desc } // DXGI_FORMAT_R8_UNORM
+        }
+        _ => desc,
+    };
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "texture computer: no layout for the description");
         return E_INVALIDARG;
@@ -630,6 +651,47 @@ mod tests {
             quality: 0,
             layout: SWIZZLED | Swizzle::SW_64KB_R_X.0,
             flags: ALLOW_RENDER_TARGET,
+        }
+    }
+
+    #[test]
+    fn unknown_format_1d_probe_returns_a_tilable_computer() {
+        let desc = ResourceDesc {
+            dimension: TEXTURE_1D,
+            width: 1,
+            height: 1,
+            mips: 0,
+            format: 0,
+            layout: 0x10a,
+            flags: 0x300000,
+            ..test_2d_desc()
+        };
+        let mut computer = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut computer), S_OK);
+        assert!(!computer.is_null());
+        let mut tiles = 0;
+        assert_eq!(
+            tiling(
+                computer,
+                &mut tiles,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(tiles, 1);
+        assert_eq!(release(computer), 0);
+
+        let mut out = std::ptr::null_mut();
+        for other in [
+            ResourceDesc { width: 2, ..desc },
+            ResourceDesc { format: u32::MAX, ..desc },
+            ResourceDesc { mips: 1, ..desc },
+        ] {
+            assert_eq!(XGCreateTextureComputer(&other, &mut out), E_INVALIDARG);
         }
     }
 

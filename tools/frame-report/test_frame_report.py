@@ -46,7 +46,15 @@ class FrameTests(unittest.TestCase):
         legacy = frame_report.summarize(rows[-1:])
         self.assertIsNone(legacy["present_fps"])
         self.assertEqual(legacy["present_frames"], 0)
-        self.assertIsNone(frame_report.summarize([dict(rows[0], present_us=0)])["present_fps"])
+        zero = dict(rows[0], present_us=0)
+        unusable = frame_report.summarize([zero])
+        self.assertIsNone(unusable["present_fps"])
+        self.assertEqual(unusable["present_frames"], 0)
+
+        mixed = frame_report.summarize([zero, *rows])
+        self.assertEqual(mixed["present_fps"], 20)
+        self.assertEqual(mixed["present_frames"], 200)
+        self.assertEqual(mixed["frames"], 650)
 
     def test_present_rate_keeps_precision_lost_in_the_logged_window_average(self):
         lines = [

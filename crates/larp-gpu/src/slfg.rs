@@ -266,6 +266,20 @@ pub(crate) fn init() {
     });
 }
 
+/// The folder `LARP_STREAMLINE_LOG` names, or `None` when it is unset,
+/// empty or `0`. Only the `0` compare trims: `cmd` keeps the space of
+/// `set LARP_STREAMLINE_LOG=0 && ...` in the value, and that must still
+/// switch the log off instead of naming a folder called `0 `. Any other
+/// value is the folder as written, surrounding spaces included.
+fn log_folder(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    value
+        .filter(|v| {
+            !v.is_empty()
+                && larp_core::switch::match_word(&v.to_string_lossy(), &["0"]).is_none()
+        })
+        .map(PathBuf::from)
+}
+
 fn load_and_init() -> Result<(), String> {
     let dir = dir().ok_or_else(|| {
         format!("no {INTERPOSER} found (LARP_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
@@ -274,7 +288,9 @@ fn load_and_init() -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in {}", dir.display()));
     }
-    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| v.trim() == "0") {
+    if std::env::var("LARP_STREAMLINE_VERIFY").is_ok_and(|v| {
+        larp_core::switch::match_word(&v, &["0"]).is_some()
+    }) {
         tracing::warn!("Streamline: the interposer's signature is not checked (LARP_STREAMLINE_VERIFY=0)");
     } else {
         verify_signature(&path)?;
@@ -286,7 +302,7 @@ fn load_and_init() -> Result<(), String> {
     let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
-    let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
+    let log_dir = log_folder(std::env::var_os("LARP_STREAMLINE_LOG").as_deref());
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
     let preferences = abi::Preferences {
@@ -1113,14 +1129,33 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+fn extra_generated(num_frames_actually_presented: u32) -> u32 {
+    num_frames_actually_presented.saturating_sub(1)
+}
+
+fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 {
+    let value = presented.map_or(1, |n| n.max(1));
+    fg_per.store(value, Relaxed);
+    extra_generated(value)
+}
+
+fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+    if is_live { fg_per.load(Relaxed).max(1) } else { 1 }
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        apply_after_present_state(&FG_PER, None);
+        return;
+    };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -1128,9 +1163,10 @@ pub(crate) fn after_present() {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
     let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
     QUIET.store(quiet, Relaxed);
     if say && refused(quiet, crate::mfg::optiscaler().is_some()) {
@@ -1141,6 +1177,7 @@ pub(crate) fn after_present() {
         );
     }
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::overlay::perf::presented_more(u64::from(extra));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1174,7 +1211,7 @@ pub(crate) fn resizing() {
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {
-    if live() { FG_PER.load(Relaxed) } else { 1 }
+    shown_per_frame_from(live(), &FG_PER)
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
@@ -1262,6 +1299,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn streamline_log_zero_is_off_even_with_cmds_trailing_space() {
+        let folder = |v: &str| log_folder(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(log_folder(None), None, "unset");
+        for value in ["", "0", "0 ", " 0", "0\t", " 0\r\n"] {
+            assert_eq!(folder(value), None, "{value:?} should switch the log off");
+        }
+        assert_eq!(folder(r"C:\logs"), Some(PathBuf::from(r"C:\logs")));
+        // Only the sentinel compare trims: a folder value is used as written.
+        assert_eq!(folder(r"C:\logs "), Some(PathBuf::from(r"C:\logs ")));
+        assert_eq!(folder("0logs"), Some(PathBuf::from("0logs")));
+    }
+
     /// #4478: MFG Unlocker's own start failed on an RTX 3070; Streamline
     /// took the options and every present showed the title's frame alone.
     #[test]
@@ -1301,6 +1351,31 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn extra_generated_counts_only_frames_beyond_title_present() {
+        assert_eq!(extra_generated(0), 0);
+        assert_eq!(extra_generated(1), 0);
+        assert_eq!(extra_generated(2), 1);
+        assert_eq!(extra_generated(3), 2);
+        assert_eq!(extra_generated(4), 3);
+        assert_eq!(shown_per_frame(), 1);
+    }
+
+    #[test]
+    fn shown_per_frame_resets_after_failed_after_present_query() {
+        let fg_per = AtomicU32::new(1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, Some(3)), 2);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 3);
+        assert_eq!(shown_per_frame_from(false, &fg_per), 1);
+
+        assert_eq!(apply_after_present_state(&fg_per, None), 0);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(shown_per_frame_from(true, &fg_per), 1);
     }
 
     #[test]

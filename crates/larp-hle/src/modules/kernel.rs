@@ -8,6 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
 
 use crate::modules::files::host;
@@ -54,10 +55,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&wide, title_buffer(out, size))
 }
 
 /// See [`GetModuleFileNameW`].
@@ -66,10 +64,18 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
         return host::get_module_file_name_a(module, out, size);
     };
     let path = wide_to_code_page(&path, CP_ACP);
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(&path, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&path, title_buffer(out, size))
+}
+
+/// The title's buffer of `size` elements; empty for a null pointer or zero
+/// length (a Rust slice may not start at null or an unaligned pointer, even
+/// when empty).
+fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() || size == 0 {
+        return &mut [];
+    }
+    // SAFETY: the title passes a non-null buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 /// Converts a Windows path for an `A` API using its specified code page.
@@ -122,7 +128,8 @@ fn title_path(module: *mut c_void) -> Option<String> {
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
 /// truncate to the buffer, report `ERROR_INSUFFICIENT_BUFFER` and return
-/// the buffer size.
+/// the buffer size. A name that fits clears the last error, as the host
+/// does: titles tell a truncated name from a whole one by it.
 fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
     let Some(room) = out.len().checked_sub(1) else {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -135,25 +142,26 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
         host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return out.len() as u32;
     }
+    host::set_last_error(ERROR_SUCCESS);
     n as u32
 }
 
+const ERROR_SUCCESS: u32 = 0;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// Console-only DLLs we implement load as a pseudo handle (titles load
 /// `xgameruntime.dll` this way), the title's DLLs as the images we map
-/// (on first use if nothing imports them); anything else loads on the host.
+/// (on first use if nothing imports them); allow-listed host DLLs load from
+/// System32 only, never from the current folder or an arbitrary path.
 pub extern "system" fn LoadLibraryExA(
     name: *const u8,
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
-    {
-        return handle;
+    if name.is_null() {
+        return host::load_null_library(file, flags);
     }
-    host::load_library_ex_a(name, file, flags)
+    load_host(&narrow(name), file, flags)
 }
 
 /// See [`LoadLibraryExA`].
@@ -162,12 +170,22 @@ pub extern "system" fn LoadLibraryExW(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
-    {
+    if name.is_null() {
+        return host::load_null_library(file, flags);
+    }
+    load_host(&wide(name), file, flags)
+}
+
+fn load_host(path: &str, file: *mut c_void, flags: u32) -> *mut c_void {
+    if let Some(handle) = find_module(path, runs_code(flags)) {
         return handle;
     }
-    host::load_library_ex_w(name, file, flags)
+    if !is_allowed_host_path(path) {
+        refuse(path);
+        host::set_last_error(ERROR_MOD_NOT_FOUND);
+        return std::ptr::null_mut();
+    }
+    crate::host::load_system_library(&dll_file(path), file, flags)
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
@@ -321,7 +339,12 @@ pub fn report_host_aborts() {
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {
-            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+            RtlCaptureStackBackTrace(
+                0,
+                frames.len() as u32,
+                frames.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
         };
         let stack: Vec<_> = frames[..usize::from(n)]
             .iter()
@@ -383,18 +406,45 @@ fn handle(m: &HleModule) -> *mut c_void {
     m as *const HleModule as *mut c_void
 }
 
+/// The file name a module name means: its last component, and, as the
+/// Windows loader reads it, a name without extension is a DLL.
+fn dll_file(path: &str) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    if file.contains('.') {
+        file.to_owned()
+    } else {
+        format!("{file}.dll")
+    }
+}
+
+/// True if `path` is either a bare DLL name or an explicit path directly inside
+/// Windows' `System32` directory (no subdirectories or traversal). Prevents an
+/// already `HostPolicy`-allowed DLL (checked in [`find_module`]) from being
+/// planted in the current folder or an arbitrary path.
+fn is_allowed_host_path(path: &str) -> bool {
+    if crate::host::is_bare_dll_name(path) {
+        return true;
+    }
+    let normalized = path.replace('/', "\\");
+    let Some((dir, file)) = normalized.rsplit_once('\\') else {
+        return false;
+    };
+    if !crate::host::is_bare_dll_name(file) {
+        return false;
+    }
+    let system_root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let sys32 = format!("{}\\system32", system_root.trim_end_matches(['\\', '/']));
+    dir.eq_ignore_ascii_case(&sys32)
+}
+
 /// The title's images and our console modules by name; `None` leaves the
 /// name to the host, which only DLLs `HostPolicy` passes through get (as at
 /// import binding); others fail. With `load`, a title DLL not mapped yet is
 /// mapped now.
 fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
-    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    // As the Windows loader does, a name without extension means a DLL.
-    let file = if file.contains('.') {
-        file.to_owned()
-    } else {
-        format!("{file}.dll")
-    };
+    let file = dll_file(path);
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
@@ -501,7 +551,8 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
     match TITLE_ARGS.get() {
         Some(args) => args.argv as *mut *mut *mut std::ffi::c_char,
         None => {
-            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)()
+            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)(
+            )
         }
     }
 }
@@ -519,6 +570,103 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
+/// What the title has asked to commit over the calls below: every successful
+/// `MEM_COMMIT` adds its size, and nothing subtracts.
+///
+/// It is **not** live title memory, and must not be read as a balance
+/// against the console's memory or the card's. `VirtualFree` is not
+/// subtracted (a release gives back a whole reservation, and what that
+/// reservation held is not known at this layer), and a second commit over
+/// pages already committed is counted again. Take it as how much the title
+/// has asked for over the run — a figure the layer had none of before, and
+/// the one that makes a run's memory line add up.
+///
+/// Why it exists: a title's `VirtualAlloc` is the one allocation in the
+/// process that neither the layer's pools nor Rust's allocator sees, so
+/// without it a run's memory has a hole in it exactly where the title is
+/// largest: one run of this title committed 35 GB in 2048 MB regions while a
+/// tracking allocator in `larp` caught nothing at all.
+static TITLE_COMMIT_REQUESTED: AtomicU64 = AtomicU64::new(0);
+
+/// `VirtualAlloc`, called by the title and answered by the host's own: the
+/// layer adds what it commits to [`TITLE_COMMIT_REQUESTED`] and names every
+/// ask of 256 MiB or more, and otherwise does what it did before this was
+/// served at all, which was nothing (the import went straight to the host).
+/// Measuring only: an ask the console's memory cannot hold is still made.
+pub extern "system" fn VirtualAlloc(
+    address: *const c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    // SAFETY: the host's own export, with the arguments it takes.
+    let done =
+        unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(address, size, kind, protect) };
+    if !done.is_null() && kind & MEM_COMMIT != 0 {
+        let requested =
+            TITLE_COMMIT_REQUESTED.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+        if size >= BIG_ASK {
+            tracing::warn!(
+                size_mb = size >> 20,
+                requested_mb = requested >> 20,
+                kind = format_args!("{kind:#x}"),
+                protect = format_args!("{protect:#x}"),
+                "title VirtualAlloc: a big ask"
+            );
+        }
+    }
+    done
+}
+
+/// `VirtualAllocEx`, counted into [`TITLE_COMMIT_REQUESTED`] like
+/// [`VirtualAlloc`], for **whatever process handle the title passes** — the
+/// figure covers every target, not only the title's own process. A title
+/// passes its own process in practice, and the alternative (counting only
+/// the current process's pseudo-handle) would silently drop the ask of one
+/// that duplicated its own handle, so the total is left as it is and named
+/// for what it covers.
+pub extern "system" fn VirtualAllocEx(
+    process: *mut c_void,
+    address: *const c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    // SAFETY: the host's own export, with the arguments it takes.
+    let done = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAllocEx(process, address, size, kind, protect)
+    };
+    if !done.is_null() && kind & MEM_COMMIT != 0 {
+        let requested =
+            TITLE_COMMIT_REQUESTED.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+        if size >= BIG_ASK {
+            tracing::warn!(
+                size_mb = size >> 20,
+                requested_mb = requested >> 20,
+                kind = format_args!("{kind:#x}"),
+                "title VirtualAllocEx: a big ask"
+            );
+        }
+    }
+    done
+}
+
+/// `VirtualFree`, answered by the host's own. It cannot subtract from
+/// [`TITLE_COMMIT_REQUESTED`]: a release gives back a whole reservation and
+/// what that reservation held is not known here.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32 {
+    // SAFETY: the host's own export, with the arguments it takes.
+    unsafe { windows_sys::Win32::System::Memory::VirtualFree(address, size, kind) }
+}
+
+/// `MEM_COMMIT`, which `windows-sys` types as a plain `u32`.
+const MEM_COMMIT: u32 = 0x1000;
+
+/// An ask at or above this size is named in the log: the sizes a title
+/// takes its streaming memory in, and the ones a run's memory line cannot
+/// otherwise account for.
+const BIG_ASK: usize = 256 << 20;
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -526,12 +674,20 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
+            // Where a title's memory calls actually come from: without this
+            // the exports below are never reached, and a title that imports
+            // its memory functions through the API set commits memory the
+            // layer neither counts nor bounds.
+            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
+            hle_export!(VirtualAlloc),
+            hle_export!(VirtualAllocEx),
+            hle_export!(VirtualFree),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
@@ -571,7 +727,7 @@ mod host {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
@@ -610,18 +766,9 @@ mod host {
         unsafe { SetLastError(code) }
     }
 
-    pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExA(name, file, flags) }
-    }
-
-    pub(super) fn load_library_ex_w(
-        name: *const u16,
-        file: *mut c_void,
-        flags: u32,
-    ) -> *mut c_void {
-        // SAFETY: see above.
-        unsafe { LoadLibraryExW(name, file, flags) }
+    pub(super) fn load_null_library(file: *mut c_void, flags: u32) -> *mut c_void {
+        // SAFETY: forwarding a null library name preserves the host's error code.
+        unsafe { LoadLibraryExW(std::ptr::null(), file, flags) }
     }
 
     pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
@@ -700,12 +847,55 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_abort_line, wide_to_code_page};
+    use super::*;
+    use windows_sys::Win32::Foundation::GetLastError;
+
+    #[test]
+    fn title_buffer_handles_null_and_zero_size_unaligned_without_ub() {
+        let slice = title_buffer::<u16>(std::ptr::null_mut(), 0);
+        assert!(slice.is_empty());
+        let slice = title_buffer::<u8>(std::ptr::null_mut(), 16);
+        assert!(slice.is_empty());
+        let unaligned = 1usize as *mut u16;
+        let slice = title_buffer::<u16>(unaligned, 0);
+        assert!(slice.is_empty());
+    }
+
+    #[test]
+    fn copy_truncated_sets_and_clears_last_error() {
+        let mut small = [0u8; 4];
+        let n = copy_truncated(b"abcdef", &mut small);
+        assert_eq!(n, 4);
+        assert_eq!(&small, b"abc\0");
+        assert_eq!(unsafe { GetLastError() }, ERROR_INSUFFICIENT_BUFFER);
+
+        let mut big = [0u8; 16];
+        let n = copy_truncated(b"abc", &mut big);
+        assert_eq!(n, 3);
+        assert_eq!(&big[..4], b"abc\0");
+        assert_eq!(unsafe { GetLastError() }, ERROR_SUCCESS);
+    }
+
+    #[test]
+    fn host_path_policy_blocks_dll_planting_outside_system32() {
+        assert!(is_allowed_host_path("kernel32.dll"));
+        assert!(is_allowed_host_path("user32"));
+        assert!(is_allowed_host_path(r"C:\Windows\System32\kernel32.dll"));
+        assert!(is_allowed_host_path(r"c:/windows/system32/ntdll.dll"));
+        assert!(!is_allowed_host_path(r".\kernel32.dll"));
+        assert!(!is_allowed_host_path(r"..\kernel32.dll"));
+        assert!(!is_allowed_host_path(r"C:\Temp\kernel32.dll"));
+        assert!(!is_allowed_host_path(
+            r"C:\Windows\System32\sub\kernel32.dll"
+        ));
+        assert!(!is_allowed_host_path(r"\\evil\share\kernel32.dll"));
+        assert!(!is_allowed_host_path(""));
+    }
 
     #[test]
     fn module_filename_a_uses_the_requested_ansi_code_page() {
         assert_eq!(
-            wide_to_code_page("C:\\Larp\\café.exe", 1252),
+            wide_to_code_page("C:\\Larp\\caf\u{e9}.exe", 1252),
             b"C:\\Larp\\caf\xe9.exe"
         );
     }
@@ -751,10 +941,6 @@ mod tests {
         );
     }
 
-    /// The losing closure never runs: counting builds proves a repeat
-    /// `set_title_args` allocates nothing, which the first-call-wins
-    /// assertion above cannot (the old allocate-then-set code leaked the
-    /// second build while still keeping the first).
     #[test]
     fn repeat_title_args_builds_nothing() {
         use std::sync::atomic::{AtomicUsize, Ordering};

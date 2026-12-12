@@ -61,14 +61,6 @@ jobs:
           chmod +x "$HOME/.radicle/bin/rad" "$HOME/.radicle/bin/radicle-node" "$HOME/.radicle/bin/git-remote-rad"
           echo "$HOME/.radicle/bin" >> "$GITHUB_PATH"
 
-      - name: Cache Radicle storage
-        uses: actions/cache@v4
-        with:
-          path: ~/.radicle/storage
-          key: radicle-storage-${{ env.RAD_RID }}-${{ github.sha }}
-          restore-keys: |
-            radicle-storage-${{ env.RAD_RID }}-
-
       - name: Configure Radicle identity and seeds
         env:
           RAD_PRIVATE_KEY: ${{ secrets.RAD_PRIVATE_KEY }}
@@ -97,37 +89,106 @@ jobs:
       - name: Mirror branches and tags to Radicle
         run: |
           set -euo pipefail
-          rad node start
-          sleep 3
-          # Without a seed policy the node logs "you are not seeding this repository;
-          # skipping sync" and announces to 0 seeds. The cache restores storage but not
-          # this policy, so set it on every run.
-          rad seed "$RAD_RID" --scope all --no-fetch
+          # BEGIN bounded-clone
+          trap 'timeout --kill-after=2s 8s rad node stop >/dev/null 2>&1 || true' EXIT
+          # Release the delegate session on both success and failure. Give
+          # cleanup its own short bound if the node has stopped responding.
+          #
+          # Keep the whole clone phase below ten minutes. The shared deadline
+          # preserves time for the rest of the 30-minute mirror job.
+          # Clone from a seed on each run so signing starts from its current
+          # sigrefs. Try the seed that verifies the canonical chain first.
+          if timeout --kill-after=5s 595s bash -euo pipefail -c '
+          rid=$1
+          shift
 
-          for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
-            rad node connect "$peer" --timeout 15sec || true
-          done
-          sleep 3
-          rad node status
+          # Reserve 25s inside the 595s outer timeout for shell overhead.
+          phase_budget=570
+          phase_deadline=$(( $(date +%s) + phase_budget ))
+          remaining() {
+            local now
+            now=$(date +%s)
+            echo $((phase_deadline - now))
+          }
+          bounded() {
+            local cap="$1"
+            shift
+            local left
+            left=$(remaining)
+            if (( left <= 1 )); then
+              return 124
+            fi
+            if (( cap > left - 1 )); then
+              cap=$((left - 1))
+            fi
+            if (( cap <= 0 )); then
+              return 124
+            fi
+            timeout --kill-after=1s "${cap}s" "$@"
+          }
 
-          if [ -d "$HOME/.radicle/storage/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn" ]; then
-            rad checkout "$RAD_RID" --no-confirm || true
-            cd larp
-          else
-            cloned=0
-            for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
-              nid="${peer%%@*}"
-              if rad clone "$RAD_RID" larp --seed "$nid" --timeout 180sec; then
-                cloned=1
+          for attempt in 1 2 3 4; do
+            if (( attempt > 1 )); then
+              echo "No seed completed the clone; restarting the node before pass $attempt/4."
+              bounded 3 rad node stop || true
+              if ! bounded 45 sleep 45; then
+                echo "Clone deadline exhausted during restart wait."
                 break
               fi
-            done
-            if [ "$cloned" -ne 1 ]; then
-              echo "::error::Failed to clone $RAD_RID from any configured seed."
-              exit 1
             fi
-            cd larp
+            if ! bounded 10 rad node start; then
+              echo "Clone deadline exhausted while starting the node."
+              break
+            fi
+            if ! bounded 3 sleep 3; then
+              break
+            fi
+            # The node needs a seed policy before it can announce.
+            if ! bounded 10 rad seed "$rid" --scope all --no-fetch; then
+              echo "Clone deadline exhausted while setting the seed policy."
+              break
+            fi
+
+            for peer in "$@"; do
+              bounded 16 rad node connect "$peer" --timeout 15sec || true
+              left=$(remaining)
+              (( left > 1 )) || break
+            done
+            if ! bounded 3 sleep 3; then
+              break
+            fi
+            if ! bounded 10 rad node status; then
+              break
+            fi
+
+            # Session refusals return quickly; early passes probe all seeds.
+            # The final pass can spend up to four minutes on a real clone.
+            cap=45
+            if (( attempt == 4 )); then
+              cap=240
+            fi
+            for peer in "$@"; do
+              left=$(remaining)
+              (( left > 1 )) || break
+              # This is the fresh clone in the ephemeral runner workspace.
+              # Discard partial output before trying another seed.
+              rm -rf -- larp
+              if bounded "$cap" rad clone "$rid" larp --seed "${peer%%@*}" --timeout "${cap}sec"; then
+                exit 0
+              fi
+            done
+          done
+          exit 1
+          ' _ "$RAD_RID" "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"
+          then
+            :
+          else
+            status=$?
+            echo "::error::Failed to clone $RAD_RID from the configured seeds (clone phase exit $status)."
+            exit 1
           fi
+          # END bounded-clone
+          cd larp
 
           git remote remove github 2>/dev/null || true
           git remote add github "https://github.com/${{ github.repository }}.git"
@@ -160,4 +221,3 @@ jobs:
           [ "$synced" = yes ] || { echo "::error::rad sync reached no seeds after 4 attempts"; exit 1; }
           sleep 180
           rad sync status
-          rad node stop || true

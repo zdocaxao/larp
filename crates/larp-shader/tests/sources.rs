@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 const DATA_ENTRIES: &str = "// The entries of ";
 
 /// Whether `name` (relative to `src`, `/`-separated) is a module its parent
-/// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
+/// declares only for tests with one of the exact guards below.
 /// Such a file is never compiled into the translator, so editing it must not
 /// change every kept translation's key. Nothing else is exempt: a file the
 /// translator compiles, `#[cfg(test)]` blocks inside it included, stays listed.
@@ -29,11 +29,16 @@ fn test_only(src: &Path, name: &str) -> bool {
     } else {
         vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
     };
-    let decl = format!("#[cfg(test)]\nmod {stem};");
+    let decl = format!("mod {stem};");
     parents
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
-        .any(|t| t.replace("\r\n", "\n").lines().map(str::trim).collect::<Vec<_>>().join("\n").contains(&decl))
+        .any(|t| {
+            let lines = t.lines().map(str::trim);
+            lines.clone().zip(lines.skip(1)).any(|(guard, line)| {
+                matches!(guard, "#[cfg(test)]" | "#[cfg(all(test, windows))]") && line == decl
+            })
+        })
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -60,7 +65,9 @@ const SCOPED: &[&str] = &[
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/host.rs",
+    "emit/partial_wave_tests.rs",
     "emit/rect.rs",
+    "emit/tail_tests.rs",
     "emit/validator.rs",
     "ir/tests.rs",
 ];
@@ -201,7 +208,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
         ("emit/sites.rs", "mod plan;"),
         ("emit/sites.rs", "pub(crate) use plan::note;"),
-        ("emit/sites.rs", "plan::substituted(c, native, p)"),
+        // The precomputed container hash still passes through listed(hash).
+        ("emit/sites.rs", "plan::substituted(hash, native, p)"),
     ]
     .into_iter()
     .map(|(f, s)| (f.to_owned(), s.to_owned()))
@@ -291,17 +299,58 @@ fn core_reaches_scoped_only_at_known_sites() {
     );
 }
 
-/// Only a module its parent declares with `#[cfg(test)]` is exempt: the
+/// Only a module its parent declares exclusively for tests is exempt: the
 /// buffer tests are; a module the translator compiles is not, even one that
 /// holds `#[cfg(test)]` blocks of its own (`emit/lower.rs`).
 #[test]
 fn only_modules_declared_for_tests_are_left_out() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     assert!(test_only(&src, "emit/buffer_tests.rs"));
+    assert!(test_only(&src, "emit/tail_tests.rs"));
     for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
         assert!(!test_only(&src, name), "{name}");
     }
     let sources = larp_shader::sources();
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
+}
+
+#[test]
+fn manifest_sources_covers_every_non_test_and_data_file_once() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let manifest = larp_shader::manifest_sources();
+    let mut expected = 0;
+    let mut missing = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let listed = manifest.iter().any(|s| *s == text);
+        if AUX.contains(&name.as_str()) && name != "emit/rect.rs" {
+            assert!(
+                !listed,
+                "{name}: auxiliary file should not be in `manifest_sources`"
+            );
+        } else {
+            expected += 1;
+            if !listed {
+                missing.push(name);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "sources missing from `larp_shader::manifest_sources`: {missing:?}"
+    );
+    assert_eq!(
+        expected,
+        manifest.len(),
+        "`larp_shader::manifest_sources` holds an entry twice"
+    );
 }
